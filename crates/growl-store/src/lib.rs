@@ -3,6 +3,7 @@
 
 mod schema;
 pub mod econ;
+pub mod reputation;
 pub mod rewards;
 
 use std::path::{Path, PathBuf};

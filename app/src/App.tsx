@@ -58,6 +58,15 @@ interface SeederProfile {
   todayBytes: number;
   todayBonus: number;
   todayReputation: number;
+  rating: number;
+  successRate: number;
+  availability: number;
+  speedBps: number;
+  completedSeeds: number;
+  failedTransfers: number;
+  interruptedTransfers: number;
+  uniqueDownloaders: number;
+  isNewcomer: boolean;
 }
 
 interface LeaderboardEntry {
@@ -66,6 +75,12 @@ interface LeaderboardEntry {
   bonusBalance: number;
   reputation: number;
   confirmedBytes: number;
+  rating: number;
+  successRate: number;
+  availability: number;
+  speedBps: number;
+  completedSeeds: number;
+  isNewcomer: boolean;
 }
 
 type View = "home" | "library" | "transfers" | "profile" | "rating";
@@ -173,6 +188,15 @@ const MOCK_PROFILE: SeederProfile = {
   todayBytes: 1_610_612_736,
   todayBonus: 96,
   todayReputation: 18,
+  rating: 876,
+  successRate: 97,
+  availability: 94,
+  speedBps: 8_808_038,
+  completedSeeds: 128,
+  failedTransfers: 2,
+  interruptedTransfers: 1,
+  uniqueDownloaders: 24,
+  isNewcomer: false,
 };
 
 const MOCK_BOARD: LeaderboardEntry[] = [
@@ -182,6 +206,12 @@ const MOCK_BOARD: LeaderboardEntry[] = [
     bonusBalance: MOCK_PROFILE.bonusBalance,
     reputation: MOCK_PROFILE.reputation,
     confirmedBytes: MOCK_PROFILE.confirmedBytes,
+    rating: MOCK_PROFILE.rating,
+    successRate: MOCK_PROFILE.successRate,
+    availability: MOCK_PROFILE.availability,
+    speedBps: MOCK_PROFILE.speedBps,
+    completedSeeds: MOCK_PROFILE.completedSeeds,
+    isNewcomer: false,
   },
   {
     rank: 2,
@@ -189,6 +219,12 @@ const MOCK_BOARD: LeaderboardEntry[] = [
     bonusBalance: 980,
     reputation: 765,
     confirmedBytes: 12_546_762_752,
+    rating: 801,
+    successRate: 93,
+    availability: 89,
+    speedBps: 6_291_456,
+    completedSeeds: 84,
+    isNewcomer: false,
   },
   {
     rank: 3,
@@ -196,6 +232,12 @@ const MOCK_BOARD: LeaderboardEntry[] = [
     bonusBalance: 864,
     reputation: 701,
     confirmedBytes: 11_272_441_856,
+    rating: 512,
+    successRate: 50,
+    availability: 100,
+    speedBps: 0,
+    completedSeeds: 0,
+    isNewcomer: true,
   },
 ];
 
@@ -525,7 +567,7 @@ function HomeView({
         </button>
         <button type="button" onClick={() => onNavigate("rating")}>
           <span className="home-stat-icon"><Medal size={20} /></span>
-          <span><small>Репутация</small><strong>{profile?.reputation ?? 0}</strong></span>
+          <span><small>Рейтинг сидера</small><strong>{profile?.rating ?? 0}</strong></span>
           <span className="home-stat-trend">#{profile?.rank ?? "—"} в рейтинге</span>
         </button>
         <button type="button" onClick={() => onNavigate("transfers")}>
@@ -690,27 +732,38 @@ function ProfileView({
           <h1>Профиль сидера</h1>
           <p>Награды и подтверждённый вклад в сеть</p>
         </div>
-        {profile?.rank && <span className="rank-chip"><Medal size={16} /> Место {profile.rank}</span>}
+        <div className="profile-badges">
+          {profile?.isNewcomer && <span className="rank-chip newcomer-chip"><ShieldCheck size={16} /> Новичок · есть exploration-слоты</span>}
+          {profile?.rank && <span className="rank-chip"><Medal size={16} /> Место {profile.rank}</span>}
+        </div>
       </div>
       {profile && (
-        <section className="profile-hero">
-          <div className="profile-identity">
-            <span className="profile-avatar"><CircleUserRound size={28} /></span>
-            <div>
-              <strong>Текущий узел</strong>
-              <span title={profile.peer}>{shortPeer(profile.peer, 14, 10)}</span>
+        <>
+          <section className="profile-hero">
+            <div className="profile-identity">
+              <span className="profile-avatar"><CircleUserRound size={28} /></span>
+              <div>
+                <strong>Текущий узел</strong>
+                <span title={profile.peer}>{shortPeer(profile.peer, 14, 10)}</span>
+              </div>
             </div>
-          </div>
-          <div className="profile-bonus">
-            <span>Бонусный баланс</span>
-            <strong>{profile.bonusBalance.toLocaleString("ru-RU")}</strong>
-            <small>+{profile.todayBonus} сегодня</small>
-          </div>
-          <div className="profile-metrics">
-            <div><span>Репутация</span><strong>{profile.reputation}</strong><small>+{profile.todayReputation} сегодня</small></div>
-            <div><span>Подтверждено</span><strong>{formatSize(profile.confirmedBytes)}</strong><small>{formatSize(profile.todayBytes)} сегодня</small></div>
-          </div>
-        </section>
+            <div className="profile-bonus">
+              <span>Бонусный баланс</span>
+              <strong>{profile.bonusBalance.toLocaleString("ru-RU")}</strong>
+              <small>+{profile.todayBonus} сегодня</small>
+            </div>
+            <div className="profile-metrics">
+              <div><span>Рейтинг сидера</span><strong>{profile.rating}<small> / 1000</small></strong><small>Надёжность {profile.successRate}% · доступность {profile.availability}%</small></div>
+              <div><span>Подтверждено</span><strong>{formatSize(profile.confirmedBytes)}</strong><small>{formatSize(profile.todayBytes)} сегодня</small></div>
+            </div>
+          </section>
+          <section className="reputation-details" aria-label="Компоненты рейтинга">
+            <div><span>Успешные передачи</span><strong>{profile.successRate}%</strong><small>{profile.failedTransfers} ошибок · {profile.interruptedTransfers} прервано</small></div>
+            <div><span>Средняя скорость</span><strong>{formatSize(profile.speedBps)}/с</strong><small>По подтверждённым частям</small></div>
+            <div><span>Завершённые раздачи</span><strong>{profile.completedSeeds}</strong><small>Без учёта повторов</small></div>
+            <div><span>Полезность для сети</span><strong>{profile.uniqueDownloaders}</strong><small>Уникальных получателей</small></div>
+          </section>
+        </>
       )}
       <section className="reward-rules">
         <div><Coins size={20} /><strong>1 бонус</strong><span>за 1 МиБ полезной передачи</span></div>
@@ -743,32 +796,31 @@ function RatingView({
   leaderboard: LeaderboardEntry[];
   profile: SeederProfile | null;
 }) {
-  const maxReputation = Math.max(...leaderboard.map((row) => row.reputation), 1);
   return (
     <>
       <div className="page-heading">
         <div>
           <h1>Рейтинг сидеров</h1>
-          <p>Локальная оценка полезной передачи обновлений</p>
+          <p>Надёжность, активность и подтверждённая польза для сети</p>
         </div>
         <span className="quiet-stat">{leaderboard.length} участников</span>
       </div>
-      <div className="rating-head" aria-hidden="true"><span>Место и сидер</span><span>Передано</span><span>Бонусы</span><span>Репутация</span></div>
+      <div className="rating-head" aria-hidden="true"><span>Место и сидер</span><span>Надёжность</span><span>Доступность</span><span>Рейтинг</span></div>
       <section className="rating-list" aria-label="Локальный рейтинг">
         {leaderboard.length === 0 ? (
           <EmptyState title="Рейтинг пока пуст" copy="Первые проверенные передачи добавят участников." />
         ) : (
           leaderboard.map((row) => (
             <article key={row.peer} className={row.peer === profile?.peer ? "rating-row current" : "rating-row"}>
-              <div className="rating-peer"><span className="rank-number">{row.rank}</span><span className="mini-avatar"><CircleUserRound size={19} /></span><div><strong>{shortPeer(row.peer)}</strong>{row.peer === profile?.peer && <small>Ваш узел</small>}</div></div>
-              <span>{formatSize(row.confirmedBytes)}</span>
-              <span>{row.bonusBalance.toLocaleString("ru-RU")}</span>
-              <div className="reputation-cell"><strong>{row.reputation}</strong><span><i style={{ transform: `scaleX(${row.reputation / maxReputation})` }} /></span></div>
+              <div className="rating-peer"><span className="rank-number">{row.rank}</span><span className="mini-avatar"><CircleUserRound size={19} /></span><div><strong>{shortPeer(row.peer)}</strong><small>{row.peer === profile?.peer ? "Ваш узел" : row.isNewcomer ? "Новичок · exploration" : `${row.completedSeeds} завершённых раздач`}</small></div></div>
+              <span className="rating-metric"><strong>{row.successRate}%</strong><small>{formatSize(row.confirmedBytes)}</small></span>
+              <span className="rating-metric"><strong>{row.availability}%</strong><small>{formatSize(row.speedBps)}/с</small></span>
+              <div className="reputation-cell"><strong>{row.rating}</strong><small>из 1000</small><span><i style={{ transform: `scaleX(${row.rating / 1000})` }} /></span></div>
             </article>
           ))
         )}
       </section>
-      <p className="rating-note"><ShieldCheck size={15} /> При подборе кандидатов узел отдаёт приоритет более высокой репутации.</p>
+      <p className="rating-note"><ShieldCheck size={15} /> Надёжные узлы получают приоритет. Каждый четвёртый слот резервируется для новичков с ротацией кандидатов.</p>
     </>
   );
 }

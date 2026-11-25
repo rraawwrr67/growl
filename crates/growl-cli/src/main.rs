@@ -490,7 +490,15 @@ async fn main() -> Result<()> {
             let profile = store.seeder_profile(&peer)?;
             println!("Seeder profile: {peer}");
             println!("  Bonus balance: {}", profile.bonus_balance);
-            println!("  Reputation:    {}", profile.reputation);
+            println!("  Rating:        {}/1000", profile.rating);
+            println!("  Reliability:   {}%", profile.success_rate);
+            println!("  Availability:  {}%", profile.availability);
+            println!("  Speed:         {} bytes/s", profile.speed_bps);
+            println!("  Completed:     {} seeds", profile.completed_seeds);
+            println!("  Failures:      {} failed, {} interrupted", profile.failed_transfers, profile.interrupted_transfers);
+            println!("  Useful for:    {} distinct downloaders", profile.unique_downloaders);
+            println!("  Newcomer:      {}", if profile.is_newcomer { "yes (exploration eligible)" } else { "no" });
+            println!("  Reward points: {}", profile.reputation);
             println!("  Confirmed:     {} bytes", profile.confirmed_bytes);
             println!(
                 "  Today:         {} bytes, +{} bonus, +{} reputation",
@@ -509,7 +517,7 @@ async fn main() -> Result<()> {
                 for row in board {
                     println!(
                         "{:<5} {:<60} {:>12} {:>10} {:>16}",
-                        row.rank, row.peer, row.bonus_balance, row.reputation, row.confirmed_bytes
+                        row.rank, row.peer, row.bonus_balance, row.rating, row.confirmed_bytes
                     );
                 }
             }

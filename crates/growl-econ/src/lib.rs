@@ -19,7 +19,11 @@
 //! total payout can never exceed the budget.
 
 mod rewards;
+mod reputation;
 
+pub use reputation::{
+    prioritize_candidates, score_reputation, ReputationMetrics, ReputationPolicy, ReputationScore,
+};
 pub use rewards::{
     calculate_reward, receipt_day, receipt_timestamp_is_valid, BonusPolicy, DailyRewardState,
     Reward, MAX_RECEIPT_AGE_MS, MAX_RECEIPT_FUTURE_SKEW_MS, MILLISECONDS_PER_DAY,

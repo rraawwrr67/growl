@@ -437,6 +437,7 @@ async fn event_loop(
                     }
 
                     SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                        observe_peer(&store, &peer_id, true);
                         if peers.insert(peer_id) {
                             let _ = event_tx.send(NodeEvent::PeerDiscovered { peer: peer_id });
                         }
@@ -451,6 +452,7 @@ async fn event_loop(
                     SwarmEvent::Behaviour(GrowlBehaviourEvent::Mdns(mdns::Event::Discovered(list))) => {
                         for (peer, addr) in list {
                             debug!("mDNS discovered {peer} at {addr}");
+                            observe_peer(&store, &peer, true);
                             swarm.add_peer_address(peer, addr.clone());
                             swarm.behaviour_mut().kad.add_address(&peer, addr);
                             if peers.insert(peer) {
@@ -461,6 +463,7 @@ async fn event_loop(
 
                     SwarmEvent::Behaviour(GrowlBehaviourEvent::Mdns(mdns::Event::Expired(list))) => {
                         for (peer, _) in list {
+                            observe_peer(&store, &peer, false);
                             if peers.remove(&peer) {
                                 let _ = event_tx.send(NodeEvent::PeerExpired { peer });
                             }
@@ -505,6 +508,7 @@ async fn event_loop(
                         peer, ..
                     })) => {
                         debug!("kad routing updated with {peer}");
+                        observe_peer(&store, &peer, true);
                         if peers.insert(peer) {
                             let _ = event_tx.send(NodeEvent::PeerDiscovered { peer });
                         }
@@ -703,6 +707,13 @@ fn handle_receipt(store: &SharedStore, local_peer: &PeerId, peer: &PeerId, recei
             outcome.reward.reputation
         ),
         Err(e) => warn!("failed to store receipt reward: {e}"),
+    }
+}
+
+fn observe_peer(store: &SharedStore, peer: &PeerId, online: bool) {
+    let store = store.lock().unwrap();
+    if let Err(e) = store.observe_peer(&peer.to_string(), online, growl_econ::now_ms()) {
+        warn!("failed to record peer availability: {e}");
     }
 }
 

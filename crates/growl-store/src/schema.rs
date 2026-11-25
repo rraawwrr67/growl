@@ -118,6 +118,35 @@ CREATE TABLE IF NOT EXISTS bonus_ledger (
     created_at_ms   INTEGER NOT NULL
 );
 
+-- Stage 5: multi-factor reputation, availability and transfer outcomes.
+-- A row is created on the first receipt, failure or availability observation.
+CREATE TABLE IF NOT EXISTS seeder_reputation_stats (
+    peer                  TEXT PRIMARY KEY,
+    successful_transfers  INTEGER NOT NULL DEFAULT 0,
+    failed_transfers      INTEGER NOT NULL DEFAULT 0,
+    interrupted_transfers INTEGER NOT NULL DEFAULT 0,
+    timed_bytes           INTEGER NOT NULL DEFAULT 0,
+    transfer_time_ms      INTEGER NOT NULL DEFAULT 0,
+    completed_seeds       INTEGER NOT NULL DEFAULT 0,
+    online_ms             INTEGER NOT NULL DEFAULT 0,
+    offline_ms            INTEGER NOT NULL DEFAULT 0,
+    last_observed_ms      INTEGER NOT NULL DEFAULT 0,
+    is_online             INTEGER,
+    updated_at_ms         INTEGER NOT NULL DEFAULT 0
+);
+
+-- One completed distribution per content/downloader pair. This prevents a
+-- retry or a duplicate receipt from inflating the completion component.
+CREATE TABLE IF NOT EXISTS seeder_completed_seeds (
+    seeder_peer     TEXT NOT NULL,
+    downloader_peer TEXT NOT NULL,
+    root_hash       TEXT NOT NULL,
+    completed_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (seeder_peer, downloader_peer, root_hash)
+);
+
+CREATE INDEX IF NOT EXISTS idx_seeder_reputation_success
+    ON seeder_reputation_stats(successful_transfers DESC, peer);
 CREATE INDEX IF NOT EXISTS idx_seeder_stats_rating
     ON seeder_stats(reputation DESC, confirmed_bytes DESC, peer);
 CREATE INDEX IF NOT EXISTS idx_bonus_ledger_peer
