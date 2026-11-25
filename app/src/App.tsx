@@ -11,6 +11,7 @@ import {
   FileBox,
   FileUp,
   Hexagon,
+  House,
   Link2,
   Medal,
   Network,
@@ -67,7 +68,7 @@ interface LeaderboardEntry {
   confirmedBytes: number;
 }
 
-type View = "library" | "transfers" | "profile" | "rating";
+type View = "home" | "library" | "transfers" | "profile" | "rating";
 type FileFilter = "all" | "seeding" | "downloading";
 
 interface Backend {
@@ -242,6 +243,7 @@ function mockBackend(): Backend {
 }
 
 const NAV_ITEMS: { id: View; label: string; icon: LucideIcon }[] = [
+  { id: "home", label: "Главная", icon: House },
   { id: "library", label: "Библиотека", icon: BookOpen },
   { id: "transfers", label: "Передачи", icon: ArrowDownUp },
   { id: "profile", label: "Профиль", icon: CircleUserRound },
@@ -442,6 +444,136 @@ function EmptyState({ title, copy }: { title: string; copy: string }) {
       <h3>{title}</h3>
       <p>{copy}</p>
     </div>
+  );
+}
+
+function HomeView({
+  files,
+  peers,
+  profile,
+  onNavigate,
+  onDownload,
+  onCopy,
+}: {
+  files: FileInfo[];
+  peers: string[];
+  profile: SeederProfile | null;
+  onNavigate: (view: View) => void;
+  onDownload: (rootHash: string) => void;
+  onCopy: (rootHash: string) => void;
+}) {
+  const featured = files.find((file) => file.role === "seeding") ?? files[0];
+  const recent = files.filter((file) => file.rootHash !== featured?.rootHash).slice(0, 4);
+  const activeCount = files.filter((file) => file.role === "downloading").length;
+  const featuredName = featured?.name.replace(/\.[^.]+$/, "").replaceAll("_", " ") ?? "Growl";
+
+  return (
+    <>
+      <div className="page-heading home-heading">
+        <div>
+          <h1>Главная</h1>
+          <p>Обновления, раздачи и награды вашего узла</p>
+        </div>
+        <span className="network-status home-online"><i />{peers.length} узлов в сети</span>
+      </div>
+
+      {featured ? (
+        <section className="home-hero" aria-labelledby="featured-title">
+          <div className="home-hero-copy">
+            <span className="home-eyebrow"><Share2 size={14} /> Доступно в сети</span>
+            <h2 id="featured-title">{featuredName}</h2>
+            <p>Раздавайте проверенные обновления другим участникам и получайте бонусы за полезную передачу.</p>
+            <div className="home-hero-meta">
+              <span>{formatSize(featured.size)}</span>
+              <span>{featured.chunksTotal.toLocaleString("ru-RU")} частей</span>
+              <span>SHA-256</span>
+            </div>
+            <div className="home-hero-actions">
+              <button
+                type="button"
+                className="primary-button"
+                onClick={() => featured.role === "downloading" ? onDownload(featured.rootHash) : onCopy(featured.rootHash)}
+              >
+                {featured.role === "downloading" ? <Play size={17} /> : <Copy size={17} />}
+                {featured.role === "downloading" ? "Продолжить" : "Копировать root hash"}
+              </button>
+              <button type="button" className="home-text-button" onClick={() => onNavigate("library")}>
+                Подробнее <ChevronRight size={16} />
+              </button>
+            </div>
+          </div>
+          <div className="home-hero-art" aria-hidden="true">
+            <span className="hero-orbit hero-orbit-one" />
+            <span className="hero-orbit hero-orbit-two" />
+            <span className="hero-node hero-node-one"><Check size={17} /></span>
+            <span className="hero-node hero-node-two"><Share2 size={17} /></span>
+            <span className="hero-node hero-node-three"><Download size={17} /></span>
+            <span className="hero-core"><Hexagon size={82} strokeWidth={1} /><Share2 size={32} /></span>
+            <strong>GROWL</strong>
+            <small>VERIFIED UPDATE</small>
+          </div>
+        </section>
+      ) : (
+        <EmptyState title="Добавьте первое обновление" copy="Опубликуйте файл, чтобы начать раздачу и получать бонусы." />
+      )}
+
+      <section className="home-stats" aria-label="Сводка узла">
+        <button type="button" onClick={() => onNavigate("profile")}>
+          <span className="home-stat-icon"><Coins size={20} /></span>
+          <span><small>Бонусный баланс</small><strong>{profile?.bonusBalance.toLocaleString("ru-RU") ?? 0}</strong></span>
+          <span className="home-stat-trend">+{profile?.todayBonus ?? 0} сегодня</span>
+        </button>
+        <button type="button" onClick={() => onNavigate("rating")}>
+          <span className="home-stat-icon"><Medal size={20} /></span>
+          <span><small>Репутация</small><strong>{profile?.reputation ?? 0}</strong></span>
+          <span className="home-stat-trend">#{profile?.rank ?? "—"} в рейтинге</span>
+        </button>
+        <button type="button" onClick={() => onNavigate("transfers")}>
+          <span className="home-stat-icon"><ArrowDownUp size={20} /></span>
+          <span><small>Активные передачи</small><strong>{activeCount}</strong></span>
+          <span className="home-stat-trend">{peers.length} источников</span>
+        </button>
+      </section>
+
+      <section className="home-recent" aria-labelledby="recent-title">
+        <div className="section-heading">
+          <div><h2 id="recent-title">Недавние обновления</h2><p>Файлы и раздачи вашей библиотеки</p></div>
+          <button type="button" className="home-text-button" onClick={() => onNavigate("library")}>Все файлы <ChevronRight size={16} /></button>
+        </div>
+        {recent.length > 0 ? (
+          <div className="home-file-grid">
+            {recent.map((file) => {
+              const progress = progressOf(file);
+              return (
+                <article className="home-file-card" key={file.rootHash}>
+                  <div className="home-file-top">
+                    <span className="file-icon"><FileBox size={23} strokeWidth={1.6} /></span>
+                    <StatusBadge role={file.role} />
+                  </div>
+                  <h3 title={file.name}>{file.name}</h3>
+                  <p>{formatSize(file.size)} · {file.chunksTotal.toLocaleString("ru-RU")} частей</p>
+                  <div className="file-progress" aria-label={`Готово ${progress}%`}><span style={{ transform: `scaleX(${progress / 100})` }} /></div>
+                  <div className="home-file-foot">
+                    <span>{file.role === "downloading" ? `${progress}% загружено` : "Готово к раздаче"}</span>
+                    <button
+                      type="button"
+                      className="icon-action"
+                      onClick={() => file.role === "downloading" ? onDownload(file.rootHash) : onCopy(file.rootHash)}
+                      aria-label={file.role === "downloading" ? `Продолжить ${file.name}` : `Копировать root hash ${file.name}`}
+                      title={file.role === "downloading" ? "Продолжить" : "Копировать root hash"}
+                    >
+                      {file.role === "downloading" ? <Play size={17} /> : <Copy size={16} />}
+                    </button>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        ) : (
+          <EmptyState title="Пока нет других файлов" copy="Новые публикации и скачивания появятся здесь." />
+        )}
+      </section>
+    </>
   );
 }
 
@@ -699,7 +831,7 @@ export default function App() {
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
   const [downloadHash, setDownloadHash] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
-  const [activeView, setActiveView] = useState<View>("library");
+  const [activeView, setActiveView] = useState<View>("home");
   const [filter, setFilter] = useState<FileFilter>("all");
   const [search, setSearch] = useState("");
 
@@ -845,6 +977,7 @@ export default function App() {
                 <button type="button" onClick={() => setNotice(null)} aria-label="Закрыть уведомление"><X size={16} /></button>
               </div>
             )}
+            {activeView === "home" && <HomeView files={files} peers={peerList} profile={profile} onNavigate={setActiveView} onDownload={startDownload} onCopy={copyHash} />}
             {activeView === "library" && <LibraryView files={filteredFiles} filter={filter} onFilter={setFilter} downloadHash={downloadHash} onDownloadHash={setDownloadHash} onDownload={startDownload} onCopy={copyHash} />}
             {activeView === "transfers" && <TransfersView files={files} downloadHash={downloadHash} onDownloadHash={setDownloadHash} onDownload={startDownload} onCopy={copyHash} />}
             {activeView === "profile" && <ProfileView profile={profile} balances={balances} onFaucet={mintFaucet} />}
