@@ -1,0 +1,7 @@
+/target
+**/node_modules
+app/dist
+growl-data/
+*.part
+.DS_Store
+._*

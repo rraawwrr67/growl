@@ -1,0 +1,28 @@
+[package]
+name = "growl-app"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "growl_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+# The Tauri app lives in the same directory tree as the CLI workspace but
+# keeps its own lockfile and target dir.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+growl-core = { path = "../../crates/growl-core" }
+growl-store = { path = "../../crates/growl-store" }
+growl-p2p = { path = "../../crates/growl-p2p" }
+tokio = { version = "1", features = ["sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -1,0 +1,21 @@
+[package]
+name = "growl-cli"
+description = "CLI front-end for the Growl stage-1 prototype"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "growl"
+path = "src/main.rs"
+
+[dependencies]
+growl-core.workspace = true
+growl-store.workspace = true
+growl-p2p.workspace = true
+tokio.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+hex.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

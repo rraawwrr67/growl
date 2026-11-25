@@ -1,0 +1,12 @@
+[package]
+name = "growl-store"
+description = "SQLite-backed local download/seeding state for Growl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+growl-core.workspace = true
+rusqlite.workspace = true
+thiserror.workspace = true
+hex.workspace = true

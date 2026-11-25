@@ -1,0 +1,14 @@
+//! P2P layer for Growl: libp2p node, wire protocol and swarm downloader.
+//!
+//! - Discovery: mDNS (local network). Kademlia DHT comes in a later stage.
+//! - Transport: TCP + Noise (encryption) + Yamux (multiplexing).
+//! - Exchange: a request-response protocol — peers ask each other for
+//!   manifests and individual chunks, addressed by the content root hash.
+
+pub mod download;
+pub mod node;
+pub mod protocol;
+
+pub use download::{download_file, DownloadProgress};
+pub use node::{Node, NodeEvent};
+pub use protocol::{GrowlRequest, GrowlResponse, PROTOCOL_NAME};

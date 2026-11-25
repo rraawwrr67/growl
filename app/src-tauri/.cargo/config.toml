@@ -1,0 +1,5 @@
+# The project lives on an exFAT external drive, where macOS creates
+# AppleDouble ("._*") files that break the Tauri build script.
+# Keep the Cargo target dir on the internal APFS volume instead.
+[build]
+target-dir = "/Users/frankenbooba/.cache/growl-tauri-target"
