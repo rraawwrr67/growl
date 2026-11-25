@@ -1,10 +1,31 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-
-/**
- * Growl UI. Talks to the Rust backend via Tauri invoke/events when
- * running inside the desktop shell; falls back to mock data when
- * opened as a plain web page (e.g. for layout review).
- */
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowDownUp,
+  BookOpen,
+  Check,
+  ChevronRight,
+  CircleUserRound,
+  Coins,
+  Copy,
+  Download,
+  FileBox,
+  FileUp,
+  Hexagon,
+  Link2,
+  Medal,
+  Network,
+  PackageOpen,
+  Play,
+  Plus,
+  Search,
+  Share2,
+  ShieldCheck,
+  Trophy,
+  Users,
+  Wallet,
+  X,
+} from "lucide-react";
+import type { LucideIcon } from "lucide-react";
 
 interface FileInfo {
   rootHash: string;
@@ -27,11 +48,6 @@ interface CompletionEvent {
   bytesFetched: number;
 }
 
-// --- Backend access layer ------------------------------------------------
-
-const isTauri =
-  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-
 interface SeederProfile {
   peer: string;
   bonusBalance: number;
@@ -51,6 +67,9 @@ interface LeaderboardEntry {
   confirmedBytes: number;
 }
 
+type View = "library" | "transfers" | "profile" | "rating";
+type FileFilter = "all" | "seeding" | "downloading";
+
 interface Backend {
   listFiles(): Promise<FileInfo[]>;
   publishWithDialog(): Promise<FileInfo | null>;
@@ -64,6 +83,9 @@ interface Backend {
   onDownloadComplete(cb: (e: CompletionEvent) => void): void;
   onPeerChange(cb: () => void): void;
 }
+
+const isTauri =
+  typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
 async function tauriBackend(): Promise<Backend> {
   const { invoke } = await import("@tauri-apps/api/core");
@@ -80,353 +102,758 @@ async function tauriBackend(): Promise<Backend> {
     getPeers: () => invoke<string[]>("get_peers"),
     getBalances: () => invoke<[string, number][]>("get_balances"),
     getSeederProfile: () => invoke<SeederProfile>("get_seeder_profile"),
-    getLeaderboard: () => invoke<LeaderboardEntry[]>("get_leaderboard", { limit: 50 }),
+    getLeaderboard: () =>
+      invoke<LeaderboardEntry[]>("get_leaderboard", { limit: 50 }),
     faucet: () => invoke<number>("faucet"),
     onProgress: (cb) => {
-      listen<ProgressEvent>("growl://progress", (e) => cb(e.payload));
+      void listen<ProgressEvent>("growl://progress", (e) => cb(e.payload));
     },
     onDownloadComplete: (cb) => {
-      listen<CompletionEvent>("growl://download-complete", (e) => cb(e.payload));
+      void listen<CompletionEvent>("growl://download-complete", (e) =>
+        cb(e.payload),
+      );
     },
     onPeerChange: (cb) => {
-      listen("growl://peer-discovered", cb);
-      listen("growl://peer-expired", cb);
+      void listen("growl://peer-discovered", cb);
+      void listen("growl://peer-expired", cb);
     },
   };
 }
 
-const MOCK: FileInfo[] = [
+const MOCK_FILES: FileInfo[] = [
   {
     rootHash: "69966cd6366f1c6e4bb40fe27959ff62a02e93f77b7877bd6f7ad1486ff8d1c1",
-    name: "demo.bin",
-    size: 1_048_576,
+    name: "Growl_Release_1.4.zip",
+    size: 1_469_849_600,
     role: "seeding",
-    chunksHave: 4,
-    chunksTotal: 4,
+    chunksHave: 5600,
+    chunksTotal: 5600,
+  },
+  {
+    rootHash: "a45190f3ee68401fbff2119af05a64bc2d555f4e29f85f9c6a7d65bc2d02ad81",
+    name: "Design_Assets.pack",
+    size: 780_140_544,
+    role: "downloading",
+    chunksHave: 1830,
+    chunksTotal: 3052,
+  },
+  {
+    rootHash: "b16c02e11ab49e766a581065a53d11b62b8ea30d6a113768f57e55f6f9ef59b302",
+    name: "Game_Update_2.8.bin",
+    size: 3_006_177_280,
+    role: "seeding",
+    chunksHave: 11440,
+    chunksTotal: 11440,
+  },
+  {
+    rootHash: "c8622e2c7e9f043b9c2e1dbaa4f0f63e2cb7890a74123f3cf057aa7f34a18890",
+    name: "World_Data.pak",
+    size: 19_534_110_720,
+    role: "seeding",
+    chunksHave: 74496,
+    chunksTotal: 74496,
+  },
+  {
+    rootHash: "d20a0a55f3a13c071620bc2e71f44ea4f99847ee6d685c3ce88410854b702aa3",
+    name: "Editor_Plugins.zip",
+    size: 402_653_184,
+    role: "downloading",
+    chunksHave: 62,
+    chunksTotal: 100,
   },
 ];
 
 const MOCK_PROFILE: SeederProfile = {
   peer: "12D3KooWMockSeeder1111111111111111111111111111111111",
-  bonusBalance: 128,
-  reputation: 42,
-  confirmedBytes: 672 * 1024 * 1024,
+  bonusBalance: 1240,
+  reputation: 842,
+  confirmedBytes: 13_795_241_984,
   rank: 1,
-  todayBytes: 96 * 1024 * 1024,
+  todayBytes: 1_610_612_736,
   todayBonus: 96,
-  todayReputation: 6,
+  todayReputation: 18,
 };
+
+const MOCK_BOARD: LeaderboardEntry[] = [
+  {
+    rank: 1,
+    peer: MOCK_PROFILE.peer,
+    bonusBalance: MOCK_PROFILE.bonusBalance,
+    reputation: MOCK_PROFILE.reputation,
+    confirmedBytes: MOCK_PROFILE.confirmedBytes,
+  },
+  {
+    rank: 2,
+    peer: "12D3KooWMockSeeder2222222222222222222222222222222222",
+    bonusBalance: 980,
+    reputation: 765,
+    confirmedBytes: 12_546_762_752,
+  },
+  {
+    rank: 3,
+    peer: "12D3KooWMockSeeder3333333333333333333333333333333333",
+    bonusBalance: 864,
+    reputation: 701,
+    confirmedBytes: 11_272_441_856,
+  },
+];
+
+const MOCK_PEERS = [
+  "12D3KooWGameHub01000000000000000000000000000000000000",
+  "12D3KooWNode7A3F0000000000000000000000000000000000000",
+  "12D3KooWRavenPeer000000000000000000000000000000000000",
+  "12D3KooWDuskNode0000000000000000000000000000000000000",
+];
+
+let mockBalance = 950;
 
 function mockBackend(): Backend {
   return {
-    listFiles: async () => MOCK,
+    listFiles: async () => MOCK_FILES.map((file) => ({ ...file })),
     publishWithDialog: async () => null,
-    download: async () => {},
-    getPeers: async () => [],
-    getBalances: async () => [["12D3KooW…mock", 950]],
+    download: async (rootHash) => {
+      const file = MOCK_FILES.find((item) => item.rootHash === rootHash);
+      if (file) {
+        file.role = "downloading";
+        file.chunksHave = Math.min(file.chunksHave, file.chunksTotal - 1);
+      } else {
+        MOCK_FILES.unshift({
+          rootHash,
+          name: `Content_${rootHash.slice(0, 8)}.bin`,
+          size: 268_435_456,
+          role: "downloading",
+          chunksHave: 0,
+          chunksTotal: 1024,
+        });
+      }
+    },
+    getPeers: async () => MOCK_PEERS,
+    getBalances: async () => [["12D3KooW…mock", mockBalance]],
     getSeederProfile: async () => MOCK_PROFILE,
-    getLeaderboard: async () => [
-      {
-        rank: 1,
-        peer: MOCK_PROFILE.peer,
-        bonusBalance: MOCK_PROFILE.bonusBalance,
-        reputation: MOCK_PROFILE.reputation,
-        confirmedBytes: MOCK_PROFILE.confirmedBytes,
-      },
-      {
-        rank: 2,
-        peer: "12D3KooWMockSeeder2222222222222222222222222222222222",
-        bonusBalance: 74,
-        reputation: 31,
-        confirmedBytes: 496 * 1024 * 1024,
-      },
-    ],
-    faucet: async () => 1950,
+    getLeaderboard: async () => MOCK_BOARD,
+    faucet: async () => {
+      mockBalance += 1000;
+      return mockBalance;
+    },
     onProgress: () => {},
     onDownloadComplete: () => {},
     onPeerChange: () => {},
   };
 }
 
-// --- UI helpers ----------------------------------------------------------
+const NAV_ITEMS: { id: View; label: string; icon: LucideIcon }[] = [
+  { id: "library", label: "Библиотека", icon: BookOpen },
+  { id: "transfers", label: "Передачи", icon: ArrowDownUp },
+  { id: "profile", label: "Профиль", icon: CircleUserRound },
+  { id: "rating", label: "Рейтинг", icon: Trophy },
+];
 
 function formatSize(bytes: number): string {
-  const units = ["B", "KiB", "MiB", "GiB"];
-  let v = bytes;
-  let u = 0;
-  while (v >= 1024 && u < units.length - 1) {
-    v /= 1024;
-    u++;
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
   }
-  return `${v.toFixed(u === 0 ? 0 : 1)} ${units[u]}`;
+  return `${value.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`;
+}
+
+function shortPeer(peer: string, head = 8, tail = 6): string {
+  if (peer.length <= head + tail + 1) return peer;
+  return `${peer.slice(0, head)}…${peer.slice(-tail)}`;
+}
+
+function progressOf(file: FileInfo): number {
+  if (file.chunksTotal === 0) return 0;
+  return Math.min(100, Math.round((file.chunksHave / file.chunksTotal) * 100));
+}
+
+function Brand() {
+  return (
+    <div className="brand">
+      <span className="brand-mark" aria-hidden="true">
+        <Hexagon size={24} strokeWidth={1.8} />
+        <Share2 size={12} className="brand-mark-inner" />
+      </span>
+      <span className="brand-copy">
+        <strong>Growl</strong>
+        <small>Share. Seed. Earn.</small>
+      </span>
+    </div>
+  );
+}
+
+function Navigation({
+  activeView,
+  onChange,
+  mobile = false,
+}: {
+  activeView: View;
+  onChange: (view: View) => void;
+  mobile?: boolean;
+}) {
+  return (
+    <nav className={mobile ? "mobile-nav" : "main-nav"} aria-label="Основная навигация">
+      {NAV_ITEMS.map(({ id, label, icon: Icon }) => (
+        <button
+          type="button"
+          key={id}
+          className={activeView === id ? "nav-item active" : "nav-item"}
+          aria-current={activeView === id ? "page" : undefined}
+          onClick={() => onChange(id)}
+          title={label}
+        >
+          <Icon size={mobile ? 20 : 18} strokeWidth={1.8} />
+          <span>{label}</span>
+        </button>
+      ))}
+    </nav>
+  );
+}
+
+function Sidebar({
+  activeView,
+  onChange,
+  profile,
+}: {
+  activeView: View;
+  onChange: (view: View) => void;
+  profile: SeederProfile | null;
+}) {
+  return (
+    <aside className="sidebar">
+      <Brand />
+      <Navigation activeView={activeView} onChange={onChange} />
+      <div className="sidebar-reward">
+        <Coins size={20} aria-hidden="true" />
+        <span>Баланс сидера</span>
+        <strong>{profile?.bonusBalance ?? 0}</strong>
+        <small>бонусов за полезную раздачу</small>
+      </div>
+      <div className="sidebar-foot">
+        <ShieldCheck size={16} />
+        <span>Только проверенные передачи</span>
+      </div>
+    </aside>
+  );
+}
+
+function StatusBadge({ role }: { role: string }) {
+  const seeding = role === "seeding";
+  return (
+    <span className={seeding ? "status-badge seeding" : "status-badge downloading"}>
+      {seeding ? <Check size={13} /> : <Download size={13} />}
+      {seeding ? "На раздаче" : "Скачивание"}
+    </span>
+  );
 }
 
 function FileRow({
   file,
   onDownload,
+  onCopy,
 }: {
   file: FileInfo;
   onDownload: (rootHash: string) => void;
+  onCopy: (rootHash: string) => void;
 }) {
-  const pct =
-    file.chunksTotal === 0
-      ? 0
-      : Math.round((file.chunksHave / file.chunksTotal) * 100);
+  const progress = progressOf(file);
   return (
-    <div className="file-row">
-      <div className="file-main">
-        <span className="file-name">{file.name}</span>
-        <span className="file-hash">{file.rootHash.slice(0, 16)}…</span>
+    <article className="file-row">
+      <div className="file-icon" aria-hidden="true">
+        <FileBox size={24} strokeWidth={1.6} />
       </div>
-      <div className="file-meta">
-        <span>{formatSize(file.size)}</span>
-        <span className={`badge badge-${file.role}`}>
-          {file.role === "seeding" ? "раздаётся" : "скачивается"}
-        </span>
-        {file.role === "downloading" && (
-          <button
-            className="row-btn"
-            onClick={() => onDownload(file.rootHash)}
-          >
-            продолжить
-          </button>
-        )}
+      <div className="file-info">
+        <div className="file-title-line">
+          <h3>{file.name}</h3>
+          <StatusBadge role={file.role} />
+        </div>
+        <div className="file-subtitle">
+          <span>{formatSize(file.size)}</span>
+          <span title={file.rootHash}>{file.rootHash.slice(0, 12)}…</span>
+        </div>
+        <div className="file-progress" aria-label={`Готово ${progress}%`}>
+          <span style={{ transform: `scaleX(${progress / 100})` }} />
+        </div>
+        <div className="file-progress-copy">
+          <span>
+            {file.chunksHave.toLocaleString("ru-RU")} / {file.chunksTotal.toLocaleString("ru-RU")} частей
+          </span>
+          <span>{progress}%</span>
+        </div>
       </div>
-      <div className="progress">
-        <div className="progress-bar" style={{ width: `${pct}%` }} />
+      {file.role === "downloading" ? (
+        <button type="button" className="icon-action" onClick={() => onDownload(file.rootHash)} aria-label={`Продолжить ${file.name}`} title="Продолжить">
+          <Play size={18} />
+        </button>
+      ) : (
+        <button type="button" className="icon-action" onClick={() => onCopy(file.rootHash)} aria-label={`Копировать root hash ${file.name}`} title="Копировать root hash">
+          <Copy size={17} />
+        </button>
+      )}
+    </article>
+  );
+}
+
+function DownloadForm({
+  value,
+  onChange,
+  onDownload,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  onDownload: (rootHash: string) => void;
+}) {
+  return (
+    <form
+      className="download-panel"
+      onSubmit={(event) => {
+        event.preventDefault();
+        onDownload(value);
+      }}
+    >
+      <Link2 size={20} aria-hidden="true" />
+      <div className="download-copy">
+        <strong>Скачать по root hash</strong>
+        <span>Проверим манифест и начнём передачу</span>
       </div>
-      <div className="progress-label">
-        {file.chunksHave}/{file.chunksTotal} частей · {pct}%
-      </div>
+      <label className="download-input">
+        <span className="sr-only">Root hash контента</span>
+        <input
+          value={value}
+          onChange={(event) => onChange(event.target.value.trim())}
+          placeholder="Вставьте идентификатор контента"
+          spellCheck={false}
+        />
+      </label>
+      <button type="submit" className="secondary-button" disabled={value.length < 16}>
+        <Download size={16} />
+        Скачать
+      </button>
+    </form>
+  );
+}
+
+function EmptyState({ title, copy }: { title: string; copy: string }) {
+  return (
+    <div className="empty-state">
+      <PackageOpen size={30} strokeWidth={1.5} />
+      <h3>{title}</h3>
+      <p>{copy}</p>
     </div>
   );
 }
 
-// --- App -----------------------------------------------------------------
+function LibraryView({
+  files,
+  filter,
+  onFilter,
+  downloadHash,
+  onDownloadHash,
+  onDownload,
+  onCopy,
+}: {
+  files: FileInfo[];
+  filter: FileFilter;
+  onFilter: (filter: FileFilter) => void;
+  downloadHash: string;
+  onDownloadHash: (value: string) => void;
+  onDownload: (rootHash: string) => void;
+  onCopy: (rootHash: string) => void;
+}) {
+  return (
+    <>
+      <div className="page-heading">
+        <div>
+          <h1>Библиотека</h1>
+          <p>Ваши файлы, обновления и активные раздачи</p>
+        </div>
+        <span className="quiet-stat">{files.length} файлов</span>
+      </div>
+      <DownloadForm value={downloadHash} onChange={onDownloadHash} onDownload={onDownload} />
+      <div className="filter-tabs" aria-label="Фильтр файлов">
+        {([
+          ["all", "Все"],
+          ["seeding", "На раздаче"],
+          ["downloading", "Скачивания"],
+        ] as [FileFilter, string][]).map(([id, label]) => (
+          <button type="button" key={id} className={filter === id ? "active" : ""} onClick={() => onFilter(id)}>
+            {label}
+          </button>
+        ))}
+      </div>
+      <section className="file-list" aria-label="Файлы">
+        {files.length === 0 ? (
+          <EmptyState title="Здесь пока пусто" copy="Опубликуйте файл или измените параметры поиска." />
+        ) : (
+          files.map((file) => <FileRow key={file.rootHash} file={file} onDownload={onDownload} onCopy={onCopy} />)
+        )}
+      </section>
+    </>
+  );
+}
+
+function TransfersView({
+  files,
+  downloadHash,
+  onDownloadHash,
+  onDownload,
+  onCopy,
+}: {
+  files: FileInfo[];
+  downloadHash: string;
+  onDownloadHash: (value: string) => void;
+  onDownload: (rootHash: string) => void;
+  onCopy: (rootHash: string) => void;
+}) {
+  const active = files.filter((file) => file.role === "downloading");
+  const average = active.length
+    ? Math.round(active.reduce((sum, file) => sum + progressOf(file), 0) / active.length)
+    : 0;
+  return (
+    <>
+      <div className="page-heading">
+        <div>
+          <h1>Передачи</h1>
+          <p>Прогресс скачивания и проверка частей</p>
+        </div>
+        <span className="quiet-stat">{active.length} активных</span>
+      </div>
+      <div className="transfer-summary">
+        <div>
+          <span>Общий прогресс</span>
+          <strong>{average}%</strong>
+        </div>
+        <div className="summary-track" aria-hidden="true">
+          <span style={{ transform: `scaleX(${average / 100})` }} />
+        </div>
+        <p>Каждая часть проверяется по SHA-256 до подписания квитанции.</p>
+      </div>
+      <DownloadForm value={downloadHash} onChange={onDownloadHash} onDownload={onDownload} />
+      <section className="file-list" aria-label="Активные передачи">
+        {active.length === 0 ? (
+          <EmptyState title="Нет активных передач" copy="Вставьте root hash выше, чтобы начать скачивание." />
+        ) : (
+          active.map((file) => <FileRow key={file.rootHash} file={file} onDownload={onDownload} onCopy={onCopy} />)
+        )}
+      </section>
+    </>
+  );
+}
+
+function ProfileView({
+  profile,
+  balances,
+  onFaucet,
+}: {
+  profile: SeederProfile | null;
+  balances: [string, number][];
+  onFaucet: () => void;
+}) {
+  return (
+    <>
+      <div className="page-heading">
+        <div>
+          <h1>Профиль сидера</h1>
+          <p>Награды и подтверждённый вклад в сеть</p>
+        </div>
+        {profile?.rank && <span className="rank-chip"><Medal size={16} /> Место {profile.rank}</span>}
+      </div>
+      {profile && (
+        <section className="profile-hero">
+          <div className="profile-identity">
+            <span className="profile-avatar"><CircleUserRound size={28} /></span>
+            <div>
+              <strong>Текущий узел</strong>
+              <span title={profile.peer}>{shortPeer(profile.peer, 14, 10)}</span>
+            </div>
+          </div>
+          <div className="profile-bonus">
+            <span>Бонусный баланс</span>
+            <strong>{profile.bonusBalance.toLocaleString("ru-RU")}</strong>
+            <small>+{profile.todayBonus} сегодня</small>
+          </div>
+          <div className="profile-metrics">
+            <div><span>Репутация</span><strong>{profile.reputation}</strong><small>+{profile.todayReputation} сегодня</small></div>
+            <div><span>Подтверждено</span><strong>{formatSize(profile.confirmedBytes)}</strong><small>{formatSize(profile.todayBytes)} сегодня</small></div>
+          </div>
+        </section>
+      )}
+      <section className="reward-rules">
+        <div><Coins size={20} /><strong>1 бонус</strong><span>за 1 МиБ полезной передачи</span></div>
+        <div><Medal size={20} /><strong>1 очко</strong><span>за 16 МиБ подтверждённых данных</span></div>
+        <div><ShieldCheck size={20} /><strong>Без накруток</strong><span>суточные лимиты и Ed25519-квитанции</span></div>
+      </section>
+      <section className="wallet-section">
+        <div className="section-heading">
+          <div><h2>Тестовый баланс</h2><p>Отдельный баланс экономики этапа 2</p></div>
+          <button type="button" className="secondary-button" onClick={onFaucet}><Plus size={16} /> 1000</button>
+        </div>
+        {balances.length === 0 ? (
+          <EmptyState title="Баланс пуст" copy="Используйте faucet для получения тестовых единиц." />
+        ) : (
+          <ul className="balance-list">
+            {balances.map(([account, balance]) => (
+              <li key={account}><Wallet size={17} /><span title={account}>{shortPeer(account, 12, 8)}</span><strong>{balance.toLocaleString("ru-RU")}</strong></li>
+            ))}
+          </ul>
+        )}
+      </section>
+    </>
+  );
+}
+
+function RatingView({
+  leaderboard,
+  profile,
+}: {
+  leaderboard: LeaderboardEntry[];
+  profile: SeederProfile | null;
+}) {
+  const maxReputation = Math.max(...leaderboard.map((row) => row.reputation), 1);
+  return (
+    <>
+      <div className="page-heading">
+        <div>
+          <h1>Рейтинг сидеров</h1>
+          <p>Локальная оценка полезной передачи обновлений</p>
+        </div>
+        <span className="quiet-stat">{leaderboard.length} участников</span>
+      </div>
+      <div className="rating-head" aria-hidden="true"><span>Место и сидер</span><span>Передано</span><span>Бонусы</span><span>Репутация</span></div>
+      <section className="rating-list" aria-label="Локальный рейтинг">
+        {leaderboard.length === 0 ? (
+          <EmptyState title="Рейтинг пока пуст" copy="Первые проверенные передачи добавят участников." />
+        ) : (
+          leaderboard.map((row) => (
+            <article key={row.peer} className={row.peer === profile?.peer ? "rating-row current" : "rating-row"}>
+              <div className="rating-peer"><span className="rank-number">{row.rank}</span><span className="mini-avatar"><CircleUserRound size={19} /></span><div><strong>{shortPeer(row.peer)}</strong>{row.peer === profile?.peer && <small>Ваш узел</small>}</div></div>
+              <span>{formatSize(row.confirmedBytes)}</span>
+              <span>{row.bonusBalance.toLocaleString("ru-RU")}</span>
+              <div className="reputation-cell"><strong>{row.reputation}</strong><span><i style={{ transform: `scaleX(${row.reputation / maxReputation})` }} /></span></div>
+            </article>
+          ))
+        )}
+      </section>
+      <p className="rating-note"><ShieldCheck size={15} /> При подборе кандидатов узел отдаёт приоритет более высокой репутации.</p>
+    </>
+  );
+}
+
+function RightRail({
+  peers,
+  files,
+  profile,
+  onProfile,
+}: {
+  peers: string[];
+  files: FileInfo[];
+  profile: SeederProfile | null;
+  onProfile: () => void;
+}) {
+  const current = files.find((file) => file.role === "downloading");
+  return (
+    <aside className="right-rail">
+      <section className="rail-section network-panel">
+        <div className="rail-heading"><div><Network size={19} /><h2>Сеть</h2></div><span className="online-dot" /></div>
+        <p>{peers.length} узлов доступно</p>
+        <ul className="peer-list">
+          {peers.slice(0, 4).map((peer) => (
+            <li key={peer}><span className="peer-dot" /><span title={peer}>{shortPeer(peer, 10, 5)}</span><Check size={14} /></li>
+          ))}
+        </ul>
+        {peers.length === 0 && <p className="rail-empty">Ожидаем обнаружение узлов…</p>}
+        <div className="network-foot"><Users size={15} /><span>mDNS + Kademlia DHT</span></div>
+      </section>
+      <section className="rail-section current-transfer">
+        <div className="rail-heading"><div><Download size={18} /><h2>Текущая передача</h2></div></div>
+        {current ? (
+          <>
+            <strong>{current.name}</strong>
+            <div className="rail-transfer-line"><span>{progressOf(current)}%</span><span>{formatSize(current.size)}</span></div>
+            <div className="file-progress"><span style={{ transform: `scaleX(${progressOf(current) / 100})` }} /></div>
+            <small>{current.chunksHave} из {current.chunksTotal} частей</small>
+          </>
+        ) : (
+          <p className="rail-empty">Все скачивания завершены.</p>
+        )}
+      </section>
+      <section className="rail-section rail-bonus">
+        <div className="rail-heading"><div><Coins size={19} /><h2>Бонусы</h2></div></div>
+        <strong className="rail-bonus-value">{profile?.bonusBalance.toLocaleString("ru-RU") ?? 0}</strong>
+        <span>бонусов на балансе</span>
+        <button type="button" onClick={onProfile}>Открыть профиль <ChevronRight size={16} /></button>
+      </section>
+      <div className="rail-proof"><ShieldCheck size={17} /><span>Награды начисляются только за проверенные данные</span></div>
+    </aside>
+  );
+}
 
 export default function App() {
   const backendRef = useRef<Backend | null>(null);
   const [files, setFiles] = useState<FileInfo[]>([]);
-  const [peers, setPeers] = useState(0);
+  const [peerList, setPeerList] = useState<string[]>([]);
   const [balances, setBalances] = useState<[string, number][]>([]);
   const [profile, setProfile] = useState<SeederProfile | null>(null);
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
   const [downloadHash, setDownloadHash] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
+  const [activeView, setActiveView] = useState<View>("library");
+  const [filter, setFilter] = useState<FileFilter>("all");
+  const [search, setSearch] = useState("");
 
   const refresh = useCallback(async () => {
-    const b = backendRef.current;
-    if (!b) return;
-    const [nextFiles, nextPeers, nextBalances, nextProfile, nextLeaderboard] =
-      await Promise.all([
-        b.listFiles(),
-        b.getPeers(),
-        b.getBalances(),
-        b.getSeederProfile(),
-        b.getLeaderboard(),
-      ]);
-    setFiles(nextFiles);
-    setPeers(nextPeers.length);
-    setBalances(nextBalances);
-    setProfile(nextProfile);
-    setLeaderboard(nextLeaderboard);
+    const backend = backendRef.current;
+    if (!backend) return;
+    try {
+      const [nextFiles, nextPeers, nextBalances, nextProfile, nextLeaderboard] =
+        await Promise.all([
+          backend.listFiles(),
+          backend.getPeers(),
+          backend.getBalances(),
+          backend.getSeederProfile(),
+          backend.getLeaderboard(),
+        ]);
+      setFiles(nextFiles);
+      setPeerList(nextPeers);
+      setBalances(nextBalances);
+      setProfile(nextProfile);
+      setLeaderboard(nextLeaderboard);
+    } catch (error) {
+      setNotice(`Не удалось обновить данные: ${String(error)}`);
+    }
   }, []);
 
   useEffect(() => {
     let timer: number | undefined;
-    (async () => {
-      const b = isTauri ? await tauriBackend() : mockBackend();
-      backendRef.current = b;
-      b.onProgress(() => refresh());
-      b.onDownloadComplete((e) => {
-        setNotice(
-          `Скачано: ${e.path.split("/").pop()} — переиспользовано ${formatSize(e.bytesReused)}, по сети ${formatSize(e.bytesFetched)}`
-        );
-        refresh();
+    let disposed = false;
+    void (async () => {
+      const backend = isTauri ? await tauriBackend() : mockBackend();
+      if (disposed) return;
+      backendRef.current = backend;
+      backend.onProgress(() => void refresh());
+      backend.onDownloadComplete((event) => {
+        setNotice(`Скачано: ${event.path.split("/").pop()} · по сети ${formatSize(event.bytesFetched)}`);
+        void refresh();
       });
-      b.onPeerChange(() => refresh());
+      backend.onPeerChange(() => void refresh());
       await refresh();
-      timer = window.setInterval(refresh, 2000);
+      timer = window.setInterval(() => void refresh(), 2000);
     })();
-    return () => window.clearInterval(timer);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
   }, [refresh]);
 
+  const filteredFiles = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    return files.filter((file) => {
+      const matchesFilter = filter === "all" || file.role === filter;
+      const matchesSearch = !query || file.name.toLowerCase().includes(query) || file.rootHash.toLowerCase().includes(query);
+      return matchesFilter && matchesSearch;
+    });
+  }, [files, filter, search]);
+
   const publish = async () => {
-    const b = backendRef.current;
-    if (!b || !isTauri) {
-      setNotice("Публикация доступна в десктоп-приложении (npm run tauri dev).");
-      return;
-    }
-    const info = await b.publishWithDialog();
-    if (info) {
-      setNotice(`Опубликовано: ${info.name} (${info.rootHash.slice(0, 16)}…)`);
-      refresh();
+    const backend = backendRef.current;
+    if (!backend) return;
+    try {
+      const info = await backend.publishWithDialog();
+      if (info) {
+        setNotice(`Опубликовано: ${info.name}`);
+        setActiveView("library");
+        await refresh();
+      } else if (!isTauri) {
+        setNotice("Выбор локального файла доступен в десктоп-приложении. Сейчас показаны демо-данные.");
+      }
+    } catch (error) {
+      setNotice(`Ошибка публикации: ${String(error)}`);
     }
   };
 
   const startDownload = async (rootHash: string) => {
-    const b = backendRef.current;
-    if (!b || !isTauri) return;
+    const backend = backendRef.current;
+    if (!backend) return;
+    if (rootHash.length < 16) {
+      setNotice("Введите root hash длиной не менее 16 символов.");
+      return;
+    }
     try {
-      await b.download(rootHash);
-      setNotice(`Скачивание началось: ${rootHash.slice(0, 16)}…`);
-    } catch (e) {
-      setNotice(`Ошибка: ${String(e)}`);
+      await backend.download(rootHash);
+      setNotice(`Передача началась: ${rootHash.slice(0, 12)}…`);
+      setDownloadHash("");
+      setActiveView("transfers");
+      await refresh();
+    } catch (error) {
+      setNotice(`Ошибка скачивания: ${String(error)}`);
+    }
+  };
+
+  const copyHash = async (rootHash: string) => {
+    try {
+      await navigator.clipboard.writeText(rootHash);
+      setNotice("Root hash скопирован в буфер обмена.");
+    } catch {
+      setNotice(`Root hash: ${rootHash}`);
     }
   };
 
   const mintFaucet = async () => {
-    const b = backendRef.current;
-    if (!b || !isTauri) return;
-    const balance = await b.faucet();
-    setNotice(`Получено 1000 тестовых единиц. Баланс: ${balance}`);
-    refresh();
+    const backend = backendRef.current;
+    if (!backend) return;
+    try {
+      const balance = await backend.faucet();
+      setNotice(`Получено 1000 тестовых единиц. Баланс: ${balance}`);
+      await refresh();
+    } catch (error) {
+      setNotice(`Ошибка faucet: ${String(error)}`);
+    }
+  };
+
+  const changeSearch = (value: string) => {
+    setSearch(value);
+    if (value) setActiveView("library");
   };
 
   return (
-    <div className="app">
-      <header className="header">
-        <h1>🐺 Growl</h1>
-        <span className="peers">
-          {peers} пиров в сети{isTauri ? "" : " · веб-превью (моки)"}
-        </span>
-      </header>
-
-      <main>
-        <div className="toolbar">
-          <button className="publish-btn" onClick={publish}>
-            + Опубликовать файл
-          </button>
-          <div className="download-form">
-            <input
-              value={downloadHash}
-              onChange={(e) => setDownloadHash(e.target.value.trim())}
-              placeholder="root hash для скачивания"
-              spellCheck={false}
-            />
-            <button
-              className="row-btn"
-              disabled={downloadHash.length < 16}
-              onClick={() => startDownload(downloadHash)}
-            >
-              Скачать
+    <div className="app-shell">
+      <Sidebar activeView={activeView} onChange={setActiveView} profile={profile} />
+      <div className="workspace">
+        <header className="topbar">
+          <label className="search-box">
+            <Search size={18} aria-hidden="true" />
+            <span className="sr-only">Поиск по библиотеке</span>
+            <input value={search} onChange={(event) => changeSearch(event.target.value)} placeholder="Поиск файлов и root hash…" />
+            {search && <button type="button" onClick={() => setSearch("")} aria-label="Очистить поиск"><X size={16} /></button>}
+          </label>
+          <div className="topbar-actions">
+            <span className="network-status"><i />{peerList.length} пиров</span>
+            <button type="button" className="profile-shortcut" onClick={() => setActiveView("profile")} aria-label="Открыть профиль">
+              <CircleUserRound size={20} />
+              <span>{shortPeer(profile?.peer ?? "Загрузка…", 6, 4)}</span>
             </button>
+            <button type="button" className="primary-button" onClick={publish}><FileUp size={17} /><span>Добавить файл</span></button>
           </div>
-        </div>
-
-        {notice && (
-          <div className="notice" onClick={() => setNotice(null)}>
-            {notice}
-          </div>
-        )}
-
-        <section className="file-list">
-          {files.length === 0 ? (
-            <p className="empty">
-              Пока пусто. Опубликуйте файл, чтобы начать раздачу.
-            </p>
-          ) : (
-            files.map((f) => (
-              <FileRow key={f.rootHash} file={f} onDownload={startDownload} />
-            ))
-          )}
-        </section>
-
-        <section className="rewards">
-          <div className="econ-header">
-            <div>
-              <h2>Бонусы и репутация</h2>
-              <p className="section-subtitle">Награды за подтверждённую раздачу обновлений</p>
-            </div>
-            {profile && <span className="rank-badge">Место {profile.rank ?? "—"}</span>}
-          </div>
-
-          {profile && (
-            <div className="profile-card">
-              <div className="profile-peer" title={profile.peer}>
-                {profile.peer.slice(0, 12)}…{profile.peer.slice(-8)}
+        </header>
+        <div className="workspace-body">
+          <main className="content">
+            {notice && (
+              <div className="notice" role="status">
+                <span>{notice}</span>
+                <button type="button" onClick={() => setNotice(null)} aria-label="Закрыть уведомление"><X size={16} /></button>
               </div>
-              <div className="stats-grid">
-                <div className="stat">
-                  <span className="stat-value">{profile.bonusBalance}</span>
-                  <span className="stat-label">бонусов</span>
-                </div>
-                <div className="stat">
-                  <span className="stat-value">{profile.reputation}</span>
-                  <span className="stat-label">репутация</span>
-                </div>
-                <div className="stat">
-                  <span className="stat-value">{formatSize(profile.confirmedBytes)}</span>
-                  <span className="stat-label">подтверждено</span>
-                </div>
-              </div>
-              <div className="today-line">
-                Сегодня: {formatSize(profile.todayBytes)} · +{profile.todayBonus} бонусов · +{profile.todayReputation} репутации
-              </div>
-            </div>
-          )}
-
-          <div className="leaderboard-wrap">
-            {leaderboard.length === 0 ? (
-              <p className="empty">Рейтинг появится после первой подтверждённой передачи.</p>
-            ) : (
-              <table className="leaderboard">
-                <thead>
-                  <tr>
-                    <th>#</th>
-                    <th>Сидер</th>
-                    <th>Репутация</th>
-                    <th>Бонусы</th>
-                    <th>Передано</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {leaderboard.map((row) => (
-                    <tr
-                      key={row.peer}
-                      className={row.peer === profile?.peer ? "current-seeder" : undefined}
-                    >
-                      <td>{row.rank}</td>
-                      <td className="account" title={row.peer}>
-                        {row.peer.slice(0, 10)}…{row.peer.slice(-6)}
-                      </td>
-                      <td className="amount">{row.reputation}</td>
-                      <td className="amount">{row.bonusBalance}</td>
-                      <td className="amount">{formatSize(row.confirmedBytes)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
             )}
-          </div>
-          <p className="limits-note">
-            1 бонус / МиБ · 1 репутация / 16 МиБ · лимит 100 бонусов и 25 репутации в сутки
-          </p>
-        </section>
-
-        <section className="econ">
-          <div className="econ-header">
-            <h2>Экономика (тест)</h2>
-            <button className="row-btn" onClick={mintFaucet}>
-              +1000 (faucet)
-            </button>
-          </div>
-          {balances.length === 0 ? (
-            <p className="empty">Балансов пока нет.</p>
-          ) : (
-            <table className="balances">
-              <tbody>
-                {balances.map(([account, balance]) => (
-                  <tr key={account}>
-                    <td className="account">{account}</td>
-                    <td className="amount">{balance}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </section>
-      </main>
+            {activeView === "library" && <LibraryView files={filteredFiles} filter={filter} onFilter={setFilter} downloadHash={downloadHash} onDownloadHash={setDownloadHash} onDownload={startDownload} onCopy={copyHash} />}
+            {activeView === "transfers" && <TransfersView files={files} downloadHash={downloadHash} onDownloadHash={setDownloadHash} onDownload={startDownload} onCopy={copyHash} />}
+            {activeView === "profile" && <ProfileView profile={profile} balances={balances} onFaucet={mintFaucet} />}
+            {activeView === "rating" && <RatingView leaderboard={leaderboard} profile={profile} />}
+          </main>
+          <RightRail peers={peerList} files={files} profile={profile} onProfile={() => setActiveView("profile")} />
+        </div>
+      </div>
+      <Navigation activeView={activeView} onChange={setActiveView} mobile />
     </div>
   );
 }
