@@ -4,10 +4,13 @@
 //! SHA-256, and the chunk hashes form a Merkle tree whose root is the
 //! content identifier of the whole file (the `root_hash` in the manifest).
 
+pub mod cdc;
 pub mod chunker;
 pub mod error;
 pub mod manifest;
 pub mod merkle;
+
+pub use cdc::{chunk_bytes_cdc, chunk_file_cdc, CdcParams};
 
 pub use chunker::{chunk_file, chunk_hashes, ChunkInfo, DEFAULT_CHUNK_SIZE};
 pub use error::CoreError;

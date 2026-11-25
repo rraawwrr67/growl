@@ -21,6 +21,12 @@ interface ProgressEvent {
   chunksTotal: number;
 }
 
+interface CompletionEvent {
+  path: string;
+  bytesReused: number;
+  bytesFetched: number;
+}
+
 // --- Backend access layer ------------------------------------------------
 
 const isTauri =
@@ -34,6 +40,7 @@ interface Backend {
   getBalances(): Promise<[string, number][]>;
   faucet(): Promise<number>;
   onProgress(cb: (e: ProgressEvent) => void): void;
+  onDownloadComplete(cb: (e: CompletionEvent) => void): void;
   onPeerChange(cb: () => void): void;
 }
 
@@ -54,6 +61,9 @@ async function tauriBackend(): Promise<Backend> {
     faucet: () => invoke<number>("faucet"),
     onProgress: (cb) => {
       listen<ProgressEvent>("growl://progress", (e) => cb(e.payload));
+    },
+    onDownloadComplete: (cb) => {
+      listen<CompletionEvent>("growl://download-complete", (e) => cb(e.payload));
     },
     onPeerChange: (cb) => {
       listen("growl://peer-discovered", cb);
@@ -82,6 +92,7 @@ function mockBackend(): Backend {
     getBalances: async () => [["12D3KooW…mock", 950]],
     faucet: async () => 1950,
     onProgress: () => {},
+    onDownloadComplete: () => {},
     onPeerChange: () => {},
   };
 }
@@ -164,6 +175,12 @@ export default function App() {
       const b = isTauri ? await tauriBackend() : mockBackend();
       backendRef.current = b;
       b.onProgress(() => refresh());
+      b.onDownloadComplete((e) => {
+        setNotice(
+          `Скачано: ${e.path.split("/").pop()} — переиспользовано ${formatSize(e.bytesReused)}, по сети ${formatSize(e.bytesFetched)}`
+        );
+        refresh();
+      });
       b.onPeerChange(() => refresh());
       await refresh();
       timer = window.setInterval(refresh, 2000);

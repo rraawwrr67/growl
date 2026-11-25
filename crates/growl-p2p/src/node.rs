@@ -692,8 +692,9 @@ fn read_chunk(path: &PathBuf, manifest_json: &str, index: u64) -> Option<Vec<u8>
     use std::io::{Read, Seek, SeekFrom};
     let manifest = Manifest::from_json(manifest_json).ok()?;
     let len = manifest.chunk_len(index)? as usize;
+    let offset = manifest.chunk_offset(index)?;
     let mut f = std::fs::File::open(path).ok()?;
-    f.seek(SeekFrom::Start(index * manifest.chunk_size as u64)).ok()?;
+    f.seek(SeekFrom::Start(offset)).ok()?;
     let mut buf = vec![0u8; len];
     f.read_exact(&mut buf).ok()?;
     Some(buf)

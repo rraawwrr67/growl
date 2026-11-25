@@ -99,6 +99,15 @@ async fn get_peer_id(state: State<'_, AppState>) -> Result<Option<String>, Strin
     Ok(node.as_ref().map(|n| n.peer_id.to_string()))
 }
 
+/// Completion payload for the `growl://download-complete` event.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompletionEvent {
+    path: String,
+    bytes_reused: u64,
+    bytes_fetched: u64,
+}
+
 #[tauri::command]
 async fn download_file(
     app: AppHandle,
@@ -133,8 +142,15 @@ async fn download_file(
         .await;
 
         match &result {
-            Ok(path) => {
-                let _ = app.emit("growl://download-complete", path.to_string_lossy().to_string());
+            Ok(summary) => {
+                let _ = app.emit(
+                    "growl://download-complete",
+                    CompletionEvent {
+                        path: summary.path.to_string_lossy().to_string(),
+                        bytes_reused: summary.bytes_reused,
+                        bytes_fetched: summary.bytes_fetched,
+                    },
+                );
             }
             Err(e) => {
                 let _ = app.emit("growl://download-error", e.to_string());

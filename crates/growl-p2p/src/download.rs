@@ -25,9 +25,22 @@ pub struct DownloadProgress {
     pub chunks_total: u64,
 }
 
+/// Result of a completed download.
+#[derive(Debug, Clone)]
+pub struct DownloadSummary {
+    pub path: PathBuf,
+    /// Bytes reconstructed from local chunks (previous versions, other
+    /// files) — never touched the network.
+    pub bytes_reused: u64,
+    /// Bytes actually downloaded from peers.
+    pub bytes_fetched: u64,
+}
+
 /// Download the file identified by `root_hash` from the swarm.
 ///
 /// - Fetches the manifest from peers if we don't have it locally.
+/// - Reuses chunks already present in any complete local file
+///   (stage 3: updates download only what changed).
 /// - Resumes from the chunks already marked present in the store.
 /// - Writes into `<output>.part`, renames to `output` when complete and
 ///   marks the file as seeding.
@@ -39,7 +52,7 @@ pub async fn download_file(
     root_hash: &str,
     output: &Path,
     mut on_progress: impl FnMut(DownloadProgress),
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<DownloadSummary> {
     // 1. Obtain the manifest (locally or from the swarm).
     let manifest = match load_local_manifest(store, root_hash) {
         Some(m) => m,
@@ -61,7 +74,12 @@ pub async fn download_file(
     }
     ensure_part_file(&part_path, manifest.size)?;
 
-    // 3. Download loop until nothing is missing.
+    // 3. Reuse chunks already present in other local files
+    //    (previous versions of the same product, or any other file).
+    let bytes_reused = reuse_local_chunks(store, &manifest, &part_path, &mut on_progress)?;
+
+    // 4. Download loop until nothing is missing.
+    let mut bytes_fetched: u64 = 0;
     let mut rr_counter: usize = 0;
     loop {
         let missing = {
@@ -104,6 +122,7 @@ pub async fn download_file(
                     match verify_chunk(index, &data, &expected) {
                         Ok(()) => {
                             write_chunk(&part_path, &manifest, index, &data)?;
+                            bytes_fetched += data.len() as u64;
                             issue_receipt(node, store, &manifest, index, peer, data.len() as u64)
                                 .await;
                             let (have, total) = {
@@ -142,8 +161,88 @@ pub async fn download_file(
         let store = store.lock().unwrap();
         store.mark_complete(root_hash, output)?;
     }
-    info!("download complete: {}", output.display());
-    Ok(output.to_path_buf())
+    info!(
+        "download complete: {} (reused {} bytes, fetched {} bytes)",
+        output.display(),
+        bytes_reused,
+        bytes_fetched
+    );
+    Ok(DownloadSummary {
+        path: output.to_path_buf(),
+        bytes_reused,
+        bytes_fetched,
+    })
+}
+
+/// Copy chunks that any other complete local file already contains.
+/// Returns the number of bytes reused without touching the network.
+fn reuse_local_chunks(
+    store: &SharedStore,
+    manifest: &Manifest,
+    part_path: &Path,
+    on_progress: &mut impl FnMut(DownloadProgress),
+) -> anyhow::Result<u64> {
+    let missing: Vec<u64> = {
+        let store = store.lock().unwrap();
+        store.missing_chunks(&manifest.root_hash)?
+    };
+    let mut reused: u64 = 0;
+
+    for index in missing {
+        let hash = &manifest.chunk_hashes[index as usize];
+        // Never "reuse" from our own incomplete .part file.
+        let found = {
+            let store = store.lock().unwrap();
+            store.find_chunk(hash)?
+        };
+        let Some((src_root, src_index)) = found else { continue };
+        if src_root == manifest.root_hash {
+            continue;
+        }
+
+        let data = {
+            let store = store.lock().unwrap();
+            let entry = store.get_file(&src_root)?;
+            let src_manifest = Manifest::from_json(&entry.manifest_json)?;
+            read_local_chunk(&entry.local_path, &src_manifest, src_index)
+        };
+        let Some(data) = data else { continue };
+
+        // Verify before trusting the local copy.
+        let expected = hash_from_hex(hash)?;
+        if verify_chunk(index, &data, &expected).is_err() {
+            warn!("local reuse: chunk {index} failed verification, fetching from network");
+            continue;
+        }
+
+        write_chunk(part_path, manifest, index, &data)?;
+        reused += data.len() as u64;
+        let (have, total) = {
+            let store = store.lock().unwrap();
+            store.mark_chunk_have(&manifest.root_hash, index)?;
+            store.progress(&manifest.root_hash)?
+        };
+        on_progress(DownloadProgress {
+            chunks_have: have,
+            chunks_total: total,
+        });
+    }
+
+    if reused > 0 {
+        info!("reused {reused} bytes from local files");
+    }
+    Ok(reused)
+}
+
+fn read_local_chunk(path: &Path, manifest: &Manifest, index: u64) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let len = manifest.chunk_len(index)? as usize;
+    let offset = manifest.chunk_offset(index)?;
+    let mut f = std::fs::File::open(path).ok()?;
+    f.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = vec![0u8; len];
+    f.read_exact(&mut buf).ok()?;
+    Some(buf)
 }
 
 /// One chunk request (kept as a fn so it fits FuturesUnordered nicely).
@@ -205,10 +304,12 @@ fn load_local_manifest(store: &SharedStore, root_hash: &str) -> Option<Manifest>
     Manifest::from_json(&entry.manifest_json).ok()
 }
 
-/// Ask every known provider for the manifest until one answers.
+/// Ask known providers for the manifest, retrying until `deadline`.
+/// Peers may be known but not yet connected, or may transiently fail —
+/// so we retry the whole candidate set until the timeout elapses.
 async fn fetch_manifest(node: &Node, root_hash: &str) -> anyhow::Result<Manifest> {
     info!("fetching manifest for {root_hash}");
-    let mut waited = false;
+    let deadline = tokio::time::Instant::now() + NO_PEER_TIMEOUT;
     loop {
         let peers = candidate_peers(node, root_hash).await;
         for peer in &peers {
@@ -221,17 +322,13 @@ async fn fetch_manifest(node: &Node, root_hash: &str) -> anyhow::Result<Manifest
                     return Ok(m);
                 }
                 Ok(None) => debug!("{peer} does not have {root_hash}"),
-                Err(e) => warn!("manifest request to {peer} failed: {e}"),
+                Err(e) => debug!("manifest request to {peer} failed: {e}"),
             }
         }
-        if waited {
-            anyhow::bail!("no peer has content {root_hash}");
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!("no peer has content {root_hash} within {:?}", NO_PEER_TIMEOUT);
         }
-        // Wait for new peers to show up, then try once more.
-        if node.wait_for_peer(NO_PEER_TIMEOUT).await.is_none() {
-            anyhow::bail!("no peers discovered within {:?}", NO_PEER_TIMEOUT);
-        }
-        waited = true;
+        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 
@@ -263,8 +360,11 @@ fn ensure_part_file(path: &Path, size: u64) -> anyhow::Result<()> {
 
 fn write_chunk(path: &Path, manifest: &Manifest, index: u64, data: &[u8]) -> anyhow::Result<()> {
     use std::io::{Seek, SeekFrom, Write};
+    let offset = manifest
+        .chunk_offset(index)
+        .ok_or_else(|| anyhow::anyhow!("chunk index {index} out of range"))?;
     let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
-    f.seek(SeekFrom::Start(index * manifest.chunk_size as u64))?;
+    f.seek(SeekFrom::Start(offset))?;
     f.write_all(data)?;
     Ok(())
 }

@@ -21,12 +21,29 @@ pub struct Manifest {
     pub name: String,
     /// Total file size in bytes.
     pub size: u64,
-    /// Chunk size used when hashing, in bytes.
+    /// Chunk size used when hashing, in bytes (fixed-size chunking).
     pub chunk_size: u32,
     /// Hex-encoded SHA-256 of every chunk, in order.
     pub chunk_hashes: Vec<String>,
     /// Hex-encoded Merkle root over `chunk_hashes` — the content ID.
     pub root_hash: String,
+    /// Chunking algorithm: "fixed" (default) or "fastcdc".
+    #[serde(default = "default_algo")]
+    pub algo: String,
+    /// Product name this file is a release of (stage 3).
+    #[serde(default)]
+    pub product: Option<String>,
+    /// Product version number (stage 3).
+    #[serde(default)]
+    pub content_version: Option<u64>,
+    /// Per-chunk lengths. Empty for fixed-size manifests (lengths are
+    /// derived from `chunk_size`); required for fastcdc.
+    #[serde(default)]
+    pub chunk_lengths: Vec<u64>,
+}
+
+fn default_algo() -> String {
+    "fixed".to_string()
 }
 
 impl Manifest {
@@ -53,6 +70,10 @@ impl Manifest {
             chunk_size: chunk_size as u32,
             chunk_hashes: leaves.iter().map(crate::hash_to_hex).collect(),
             root_hash: crate::hash_to_hex(&root),
+            algo: "fixed".to_string(),
+            product: None,
+            content_version: None,
+            chunk_lengths: vec![],
         })
     }
 
@@ -85,10 +106,43 @@ impl Manifest {
         Self::from_json(&s)
     }
 
-    /// Expected byte length of chunk `index` (last chunk may be short).
+    /// Build a manifest with content-defined chunking (stage 3 updates).
+    pub fn from_file_cdc(
+        path: &Path,
+        params: crate::CdcParams,
+        product: Option<String>,
+        content_version: Option<u64>,
+    ) -> Result<Self, CoreError> {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "unnamed".to_string());
+
+        let (size, chunks) = crate::chunk_file_cdc(path, params)?;
+        let leaves: Vec<crate::Hash> = chunks.iter().map(|c| c.hash).collect();
+        let root = merkle_root(&leaves)?;
+
+        Ok(Manifest {
+            version: 2,
+            name,
+            size,
+            chunk_size: params.max, // informational for CDC
+            chunk_hashes: leaves.iter().map(crate::hash_to_hex).collect(),
+            root_hash: crate::hash_to_hex(&root),
+            algo: "fastcdc".to_string(),
+            product,
+            content_version,
+            chunk_lengths: chunks.iter().map(|c| c.len).collect(),
+        })
+    }
+
+    /// Expected byte length of chunk `index`.
     pub fn chunk_len(&self, index: u64) -> Option<u64> {
         if index >= self.chunk_count() {
             return None;
+        }
+        if !self.chunk_lengths.is_empty() {
+            return self.chunk_lengths.get(index as usize).copied();
         }
         let chunk_size = self.chunk_size as u64;
         if index == self.chunk_count() - 1 {
@@ -101,6 +155,17 @@ impl Manifest {
         } else {
             Some(chunk_size)
         }
+    }
+
+    /// Byte offset of chunk `index` in the file.
+    pub fn chunk_offset(&self, index: u64) -> Option<u64> {
+        if index >= self.chunk_count() {
+            return None;
+        }
+        if !self.chunk_lengths.is_empty() {
+            return Some(self.chunk_lengths[..index as usize].iter().sum());
+        }
+        Some(index * self.chunk_size as u64)
     }
 }
 
@@ -156,6 +221,10 @@ mod tests {
             chunk_size: 1024,
             chunk_hashes: vec![crate::hash_to_hex(&crate::sha256(&[]))],
             root_hash: crate::hash_to_hex(&crate::sha256(&[])),
+            algo: "fixed".into(),
+            product: None,
+            content_version: None,
+            chunk_lengths: vec![],
         };
         assert_eq!(m.chunk_len(0), Some(0));
         assert_eq!(m.chunk_len(1), None);

@@ -37,6 +37,16 @@ enum Command {
     Publish {
         /// Path to the file to publish.
         file: PathBuf,
+        /// Product name this file is a release of (enables versioning).
+        #[arg(long)]
+        product: Option<String>,
+        /// Product version number.
+        #[arg(long)]
+        version: Option<u64>,
+        /// Use content-defined chunking (FastCDC) — enables cheap
+        /// delta updates. Implied when --product is given.
+        #[arg(long)]
+        cdc: bool,
     },
     /// List all files this node knows about.
     List,
@@ -148,20 +158,34 @@ async fn main() -> Result<()> {
     let manifests_dir = cli.data_dir.join("manifests");
 
     match cli.command {
-        Command::Publish { file } => {
+        Command::Publish { file, product, version, cdc } => {
             let file = file
                 .canonicalize()
                 .with_context(|| format!("cannot open {}", file.display()))?;
             println!("Hashing {} ...", file.display());
 
-            let manifest = Manifest::from_file(&file)?;
+            let use_cdc = cdc || product.is_some();
+            let manifest = if use_cdc {
+                Manifest::from_file_cdc(
+                    &file,
+                    growl_core::CdcParams::default(),
+                    product.clone(),
+                    version,
+                )?
+            } else {
+                Manifest::from_file(&file)?
+            };
             let manifest_path = manifest.save_to(&manifests_dir)?;
             store.upsert_file(&manifest, FileRole::Seeding, &file)?;
 
             println!();
             println!("Published:  {}", manifest.name);
+            if let (Some(p), Some(v)) = (&manifest.product, manifest.content_version) {
+                println!("Product:    {p} v{v}");
+            }
+            println!("Algorithm:  {}", manifest.algo);
             println!("Size:       {} bytes", manifest.size);
-            println!("Chunks:     {} x {} bytes", manifest.chunk_count(), manifest.chunk_size);
+            println!("Chunks:     {}", manifest.chunk_count());
             println!("Root hash:  {}", manifest.root_hash);
             println!("Manifest:   {}", manifest_path.display());
             println!();
@@ -174,7 +198,7 @@ async fn main() -> Result<()> {
                 println!("No files yet. Use `growl publish <FILE>` to seed one.");
                 return Ok(());
             }
-            println!("{:<10} {:<8} {:<12} {}", "ROLE", "CHUNKS", "SIZE", "NAME (root hash)");
+            println!("{:<10} {:<8} {:<12} {} ({})", "ROLE", "CHUNKS", "SIZE", "NAME", "ROOT HASH");
             for f in files {
                 let (have, total) = store.progress(&f.root_hash)?;
                 println!(
@@ -183,7 +207,7 @@ async fn main() -> Result<()> {
                     format!("{have}/{total}"),
                     f.size,
                     f.name,
-                    &f.root_hash[..16]
+                    f.root_hash
                 );
             }
         }
@@ -332,7 +356,7 @@ async fn main() -> Result<()> {
             };
 
             let started = std::time::Instant::now();
-            let path = growl_p2p::download_file(&node, &shared, &root_hash, &output, |p| {
+            let summary = growl_p2p::download_file(&node, &shared, &root_hash, &output, |p| {
                 println!("Progress: {}/{} chunks", p.chunks_have, p.chunks_total);
             })
             .await?;
@@ -340,9 +364,13 @@ async fn main() -> Result<()> {
             println!();
             println!(
                 "Done: {} ({} bytes in {:?})",
-                path.display(),
-                std::fs::metadata(&path)?.len(),
+                summary.path.display(),
+                std::fs::metadata(&summary.path)?.len(),
                 started.elapsed()
+            );
+            println!(
+                "Reused locally: {} bytes · Downloaded: {} bytes",
+                summary.bytes_reused, summary.bytes_fetched
             );
             node.shutdown().await;
         }

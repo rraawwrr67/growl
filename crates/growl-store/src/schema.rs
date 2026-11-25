@@ -21,6 +21,15 @@ CREATE TABLE IF NOT EXISTS chunks (
 CREATE INDEX IF NOT EXISTS idx_chunks_missing
     ON chunks(root_hash, have);
 
+-- Content-addressed chunk index: which local file holds a chunk with
+-- this hash. Enables cross-version and cross-file chunk reuse (stage 3).
+CREATE TABLE IF NOT EXISTS chunk_locations (
+    chunk_hash  TEXT NOT NULL,
+    root_hash   TEXT NOT NULL REFERENCES files(root_hash) ON DELETE CASCADE,
+    chunk_index INTEGER NOT NULL,
+    PRIMARY KEY (chunk_hash, root_hash)
+);
+
 -- Stage 2: transfer accounting and test economy.
 
 -- Signed receipts: one per (content, chunk, seeder, downloader) pair.

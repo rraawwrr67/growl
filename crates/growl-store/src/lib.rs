@@ -111,7 +111,8 @@ impl Store {
             ],
         )?;
 
-        // Make sure the chunk table has one row per chunk.
+        // Make sure the chunk table has one row per chunk, and index
+        // chunk locations for cross-version reuse.
         let tx = self.conn.unchecked_transaction()?;
         for (i, hash) in manifest.chunk_hashes.iter().enumerate() {
             let have = if role == FileRole::Seeding { 1 } else { 0 };
@@ -121,9 +122,34 @@ impl Store {
                  ON CONFLICT(root_hash, chunk_index) DO NOTHING",
                 params![manifest.root_hash, i as i64, hash, have],
             )?;
+            tx.execute(
+                "INSERT INTO chunk_locations (chunk_hash, root_hash, chunk_index)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(chunk_hash, root_hash) DO NOTHING",
+                params![hash, manifest.root_hash, i as i64],
+            )?;
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Find a complete local file that contains a chunk with this hash.
+    /// Returns (root_hash of the source file, chunk index inside it).
+    pub fn find_chunk(&self, chunk_hash: &str) -> Result<Option<(String, u64)>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT cl.root_hash, cl.chunk_index FROM chunk_locations cl
+                 JOIN files f ON f.root_hash = cl.root_hash
+                 WHERE cl.chunk_hash = ?1 AND f.role = 'seeding'
+                 LIMIT 1",
+                params![chunk_hash],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64)),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(StoreError::Sqlite(other)),
+            })
     }
 
     /// Fetch a file entry by root hash.
@@ -230,6 +256,10 @@ mod tests {
                 .map(|i| growl_core::hash_to_hex(&growl_core::sha256(&[i as u8; 32])))
                 .collect(),
             root_hash: growl_core::hash_to_hex(&growl_core::sha256(b"root")),
+            algo: "fixed".into(),
+            product: None,
+            content_version: None,
+            chunk_lengths: vec![],
         }
     }
 
