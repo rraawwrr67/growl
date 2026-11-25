@@ -11,6 +11,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use growl_core::Manifest;
 use growl_p2p::{Node, NodeEvent};
+use growl_store::rewards::{LeaderboardEntry, SeederProfile};
 use growl_store::{FileRole, Store};
 
 /// Shared application state.
@@ -179,6 +180,29 @@ async fn faucet(state: State<'_, AppState>) -> Result<i64, String> {
 }
 
 #[tauri::command]
+async fn get_seeder_profile(state: State<'_, AppState>) -> Result<SeederProfile, String> {
+    let peer = {
+        let node = state.node.lock().await;
+        node.as_ref()
+            .map(|n| n.peer_id.to_string())
+            .ok_or("node not running")?
+    };
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.seeder_profile(&peer).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_leaderboard(
+    state: State<AppState>,
+    limit: Option<u32>,
+) -> Result<Vec<LeaderboardEntry>, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store
+        .leaderboard(limit.unwrap_or(50))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 fn get_receipt_count(state: State<AppState>, root_hash: String) -> Result<usize, String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
     Ok(store.receipts_for(&root_hash).map_err(|e| e.to_string())?.len())
@@ -251,6 +275,8 @@ pub fn run() {
             download_file,
             get_balances,
             faucet,
+            get_seeder_profile,
+            get_leaderboard,
             get_receipt_count,
         ])
         .run(tauri::generate_context!())

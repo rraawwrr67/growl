@@ -56,7 +56,7 @@ pub async fn download_file(
     // 1. Obtain the manifest (locally or from the swarm).
     let manifest = match load_local_manifest(store, root_hash) {
         Some(m) => m,
-        None => fetch_manifest(node, root_hash).await?,
+        None => fetch_manifest(node, store, root_hash).await?,
     };
 
     info!(
@@ -90,7 +90,7 @@ pub async fn download_file(
             break;
         }
 
-        let peers = candidate_peers(node, root_hash).await;
+        let peers = candidate_peers(node, store, root_hash).await;
         if peers.is_empty() {
             info!("no peers, waiting...");
             if node.wait_for_peer(NO_PEER_TIMEOUT).await.is_none() {
@@ -280,20 +280,16 @@ async fn issue_receipt(
         warn!("failed to sign receipt for chunk {index}");
         return;
     };
-    // Local copy (direction: issued) — our own accounting.
+    // Local copy updates the same observable seeder statistics as the
+    // seeder's own copy. A retry remains idempotent in SQLite.
     {
         let store = store.lock().unwrap();
-        let _ = store.record_receipt(
-            &receipt.root_hash,
-            receipt.chunk_index,
-            &receipt.chunk_hash,
-            receipt.bytes,
-            &receipt.seeder_peer,
-            &receipt.downloader_peer,
-            receipt.timestamp_ms,
-            &receipt.signature,
+        if let Err(e) = store.record_receipt_with_reward(
+            &receipt,
             growl_store::econ::ReceiptDirection::Issued,
-        );
+        ) {
+            warn!("failed to record local seeder reward: {e}");
+        }
     }
     node.submit_receipt(seeder, receipt).await;
 }
@@ -307,11 +303,15 @@ fn load_local_manifest(store: &SharedStore, root_hash: &str) -> Option<Manifest>
 /// Ask known providers for the manifest, retrying until `deadline`.
 /// Peers may be known but not yet connected, or may transiently fail —
 /// so we retry the whole candidate set until the timeout elapses.
-async fn fetch_manifest(node: &Node, root_hash: &str) -> anyhow::Result<Manifest> {
+async fn fetch_manifest(
+    node: &Node,
+    store: &SharedStore,
+    root_hash: &str,
+) -> anyhow::Result<Manifest> {
     info!("fetching manifest for {root_hash}");
     let deadline = tokio::time::Instant::now() + NO_PEER_TIMEOUT;
     loop {
-        let peers = candidate_peers(node, root_hash).await;
+        let peers = candidate_peers(node, store, root_hash).await;
         for peer in &peers {
             match node.get_manifest(*peer, root_hash).await {
                 Ok(Some(m)) => {
@@ -332,15 +332,27 @@ async fn fetch_manifest(node: &Node, root_hash: &str) -> anyhow::Result<Manifest
     }
 }
 
-/// Peers worth asking for content: DHT providers first, then every
-/// connected peer as a fallback (covers LANs where only mDNS works).
-async fn candidate_peers(node: &Node, root_hash: &str) -> Vec<libp2p::PeerId> {
+/// Peers worth asking for content: DHT providers first, then connected peers.
+/// Locally observed reputation gives priority without excluding new seeders.
+async fn candidate_peers(
+    node: &Node,
+    store: &SharedStore,
+    root_hash: &str,
+) -> Vec<libp2p::PeerId> {
     let mut peers = node.find_providers(root_hash, Duration::from_secs(10)).await;
     for p in node.connected_peers().await {
         if !peers.contains(&p) {
             peers.push(p);
         }
     }
+
+    let reputations = {
+        let store = store.lock().unwrap();
+        store.reputations().unwrap_or_default()
+    };
+    peers.sort_by_key(|peer| {
+        std::cmp::Reverse(reputations.get(&peer.to_string()).copied().unwrap_or(0))
+    });
     peers
 }
 

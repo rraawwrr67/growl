@@ -1791,8 +1791,10 @@ name = "growl-store"
 version = "0.1.0"
 dependencies = [
  "growl-core",
+ "growl-econ",
  "hex",
  "rusqlite",
+ "serde",
  "thiserror 2.0.21",
 ]
 

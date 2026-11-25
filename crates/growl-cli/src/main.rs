@@ -98,6 +98,12 @@ enum Command {
     },
     /// Show test-currency balances.
     Balance,
+    /// Show this node's seeder profile and the local reputation leaderboard.
+    Rating {
+        /// Maximum number of leaderboard rows.
+        #[arg(long, default_value = "20")]
+        limit: u32,
+    },
     /// Run a P2P node that serves every published file to the swarm.
     Seed {
         /// TCP port to listen on (0 = pick a free port).
@@ -476,6 +482,36 @@ async fn main() -> Result<()> {
             println!("{:<60} {:>10}", "ACCOUNT", "BALANCE");
             for (account, balance) in balances {
                 println!("{:<60} {:>10}", account, balance);
+            }
+        }
+
+        Command::Rating { limit } => {
+            let peer = growl_p2p::peer_id_at(&cli.data_dir.join("identity.key"))?;
+            let profile = store.seeder_profile(&peer)?;
+            println!("Seeder profile: {peer}");
+            println!("  Bonus balance: {}", profile.bonus_balance);
+            println!("  Reputation:    {}", profile.reputation);
+            println!("  Confirmed:     {} bytes", profile.confirmed_bytes);
+            println!(
+                "  Today:         {} bytes, +{} bonus, +{} reputation",
+                profile.today_bytes, profile.today_bonus, profile.today_reputation
+            );
+            println!(
+                "  Rank:          {}",
+                profile.rank.map_or("unranked".into(), |r| r.to_string())
+            );
+            println!();
+            let board = store.leaderboard(limit)?;
+            if board.is_empty() {
+                println!("No rated seeders yet. Verified transfers will appear here.");
+            } else {
+                println!("{:<5} {:<60} {:>12} {:>10} {:>16}", "RANK", "SEEDER", "BONUSES", "RATING", "BYTES");
+                for row in board {
+                    println!(
+                        "{:<5} {:<60} {:>12} {:>10} {:>16}",
+                        row.rank, row.peer, row.bonus_balance, row.reputation, row.confirmed_bytes
+                    );
+                }
             }
         }
     }

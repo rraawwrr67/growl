@@ -537,7 +537,7 @@ async fn event_loop(
                         request_response::Event::Message { peer, message, .. },
                     )) => match message {
                         request_response::Message::Request { request, channel, .. } => {
-                            let response = serve_request(&store, &peer, request);
+                            let response = serve_request(&store, swarm.local_peer_id(), &peer, request);
                             if swarm.behaviour_mut().exchange.send_response(channel, response).is_err() {
                                 warn!("failed to send response to {peer}");
                             }
@@ -602,7 +602,12 @@ fn announce(
 }
 
 /// Answer an inbound request from the local store.
-fn serve_request(store: &SharedStore, peer: &PeerId, request: GrowlRequest) -> GrowlResponse {
+fn serve_request(
+    store: &SharedStore,
+    local_peer: &PeerId,
+    peer: &PeerId,
+    request: GrowlRequest,
+) -> GrowlResponse {
     match request {
         GrowlRequest::GetManifest { root_hash } => {
             let entry = {
@@ -633,18 +638,17 @@ fn serve_request(store: &SharedStore, peer: &PeerId, request: GrowlRequest) -> G
             }
         }
         GrowlRequest::SubmitReceipt { receipt } => {
-            handle_receipt(store, peer, receipt);
+            handle_receipt(store, local_peer, peer, receipt);
             GrowlResponse::Ack
         }
     }
 }
 
-/// Validate and record an inbound receipt.
+/// Validate and reward an inbound receipt.
 ///
-/// Checks: signature valid, the embedded key matches the claimed
-/// downloader, the claimed downloader is the peer actually talking to us,
-/// and the chunk hash matches our manifest (no credit for junk data).
-fn handle_receipt(store: &SharedStore, peer: &PeerId, receipt: Receipt) {
+/// Checks the Ed25519 signature, both peer bindings, timestamp window, chunk
+/// hash and exact chunk length before any local statistics are changed.
+fn handle_receipt(store: &SharedStore, local_peer: &PeerId, peer: &PeerId, receipt: Receipt) {
     if receipt.verify().is_err() {
         warn!("receipt from {peer}: bad signature, dropped");
         return;
@@ -653,6 +657,19 @@ fn handle_receipt(store: &SharedStore, peer: &PeerId, receipt: Receipt) {
         warn!("receipt from {peer}: claims another downloader, dropped");
         return;
     }
+    if receipt.seeder_peer != local_peer.to_string() {
+        warn!("receipt from {peer}: rewards another seeder, dropped");
+        return;
+    }
+    if receipt.seeder_peer == receipt.downloader_peer {
+        warn!("receipt from {peer}: self-transfer, dropped");
+        return;
+    }
+    if !growl_econ::receipt_timestamp_is_valid(receipt.timestamp_ms, growl_econ::now_ms()) {
+        warn!("receipt from {peer}: timestamp outside accepted window, dropped");
+        return;
+    }
+
     let store = store.lock().unwrap();
     let Ok(entry) = store.get_file(&receipt.root_hash) else {
         debug!("receipt from {peer}: unknown content, dropped");
@@ -668,23 +685,24 @@ fn handle_receipt(store: &SharedStore, peer: &PeerId, receipt: Receipt) {
         warn!("receipt from {peer}: chunk hash mismatch, dropped");
         return;
     }
-    match store.record_receipt(
-        &receipt.root_hash,
-        receipt.chunk_index,
-        &receipt.chunk_hash,
-        receipt.bytes,
-        &receipt.seeder_peer,
-        &receipt.downloader_peer,
-        receipt.timestamp_ms,
-        &receipt.signature,
-        ReceiptDirection::Received,
-    ) {
-        Ok(true) => debug!(
-            "receipt recorded: chunk {} of {} from {}",
-            receipt.chunk_index, &receipt.root_hash[..8.min(8)], peer
+    if manifest.chunk_len(receipt.chunk_index) != Some(receipt.bytes) {
+        warn!("receipt from {peer}: chunk length mismatch, dropped");
+        return;
+    }
+
+    match store.record_receipt_with_reward(&receipt, ReceiptDirection::Received) {
+        Ok(outcome) if outcome.duplicate => {
+            debug!("duplicate receipt from {peer}, ignored")
+        }
+        Ok(outcome) => debug!(
+            "receipt recorded: chunk {} of {} from {}; +{} bonus, +{} reputation",
+            receipt.chunk_index,
+            &receipt.root_hash[..8.min(receipt.root_hash.len())],
+            peer,
+            outcome.reward.bonus,
+            outcome.reward.reputation
         ),
-        Ok(false) => debug!("duplicate receipt from {peer}, ignored"),
-        Err(e) => warn!("failed to store receipt: {e}"),
+        Err(e) => warn!("failed to store receipt reward: {e}"),
     }
 }
 

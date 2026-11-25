@@ -77,4 +77,49 @@ CREATE TABLE IF NOT EXISTS payouts (
     amount      INTEGER NOT NULL,
     created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- Stage 4: locally observed seeder statistics and reward audit trail.
+-- Both received and locally issued receipts contribute: every node can
+-- build the same local reputation view without a central coordinator.
+CREATE TABLE IF NOT EXISTS seeder_stats (
+    peer            TEXT PRIMARY KEY,
+    bonus_balance   INTEGER NOT NULL DEFAULT 0,
+    reputation      INTEGER NOT NULL DEFAULT 0,
+    confirmed_bytes INTEGER NOT NULL DEFAULT 0,
+    updated_at_ms   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS seeder_daily_stats (
+    peer              TEXT NOT NULL,
+    day               INTEGER NOT NULL,
+    confirmed_bytes   INTEGER NOT NULL DEFAULT 0,
+    bonus_earned      INTEGER NOT NULL DEFAULT 0,
+    reputation_earned INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (peer, day)
+);
+
+CREATE TABLE IF NOT EXISTS downloader_daily_stats (
+    seeder_peer     TEXT NOT NULL,
+    downloader_peer TEXT NOT NULL,
+    day             INTEGER NOT NULL,
+    confirmed_bytes INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (seeder_peer, downloader_peer, day)
+);
+
+CREATE TABLE IF NOT EXISTS bonus_ledger (
+    id              INTEGER PRIMARY KEY,
+    receipt_id      INTEGER NOT NULL UNIQUE REFERENCES receipts(id),
+    peer            TEXT NOT NULL,
+    downloader_peer TEXT NOT NULL,
+    day             INTEGER NOT NULL,
+    credited_bytes  INTEGER NOT NULL,
+    bonus           INTEGER NOT NULL,
+    reputation      INTEGER NOT NULL,
+    created_at_ms   INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_seeder_stats_rating
+    ON seeder_stats(reputation DESC, confirmed_bytes DESC, peer);
+CREATE INDEX IF NOT EXISTS idx_bonus_ledger_peer
+    ON bonus_ledger(peer, day);
 "#;

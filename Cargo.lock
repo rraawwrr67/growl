@@ -1019,8 +1019,11 @@ name = "growl-store"
 version = "0.1.0"
 dependencies = [
  "growl-core",
+ "growl-econ",
  "hex",
+ "libp2p-identity",
  "rusqlite",
+ "serde",
  "thiserror 2.0.21",
 ]
 

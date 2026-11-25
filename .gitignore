@@ -1,4 +1,5 @@
 /target
+/app/src-tauri/target/
 **/node_modules
 app/dist
 growl-data/

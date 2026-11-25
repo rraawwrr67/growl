@@ -240,3 +240,133 @@ body {
   text-align: right;
   font-weight: 600;
 }
+
+.rewards {
+  margin-top: 32px;
+  border-top: 1px solid var(--border);
+  padding-top: 16px;
+}
+
+.rewards h2 {
+  font-size: 16px;
+  margin: 0;
+}
+
+.section-subtitle {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.rank-badge {
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(63, 206, 139, 0.12);
+  color: var(--green);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.profile-card {
+  margin-top: 16px;
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: linear-gradient(135deg, rgba(79, 140, 255, 0.08), var(--panel));
+}
+
+.profile-peer {
+  color: var(--muted);
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+}
+
+.stats-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.stat {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.stat-value {
+  font-size: 22px;
+  font-weight: 700;
+}
+
+.stat-label,
+.today-line,
+.limits-note {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.today-line {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.leaderboard-wrap {
+  margin-top: 16px;
+  overflow-x: auto;
+}
+
+.leaderboard {
+  width: 100%;
+  min-width: 560px;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.leaderboard th,
+.leaderboard td {
+  padding: 9px 8px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+}
+
+.leaderboard th {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.leaderboard th:nth-child(n + 3),
+.leaderboard td:nth-child(n + 3) {
+  text-align: right;
+}
+
+.leaderboard .account {
+  font-family: ui-monospace, monospace;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.leaderboard .current-seeder {
+  background: rgba(79, 140, 255, 0.07);
+}
+
+.limits-note {
+  margin: 12px 0 0;
+  line-height: 1.5;
+}
+
+@media (max-width: 560px) {
+  .stats-grid {
+    gap: 8px;
+  }
+
+  .stat-value {
+    font-size: 18px;
+  }
+
+  .today-line {
+    line-height: 1.6;
+  }
+}

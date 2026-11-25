@@ -18,6 +18,13 @@
 //! receipt-confirmed bytes. Integer remainders stay in the pool, so the
 //! total payout can never exceed the budget.
 
+mod rewards;
+
+pub use rewards::{
+    calculate_reward, receipt_day, receipt_timestamp_is_valid, BonusPolicy, DailyRewardState,
+    Reward, MAX_RECEIPT_AGE_MS, MAX_RECEIPT_FUTURE_SKEW_MS, MILLISECONDS_PER_DAY,
+};
+
 use libp2p_identity::{Keypair, PeerId, PublicKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

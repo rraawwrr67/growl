@@ -32,12 +32,33 @@ interface CompletionEvent {
 const isTauri =
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
+interface SeederProfile {
+  peer: string;
+  bonusBalance: number;
+  reputation: number;
+  confirmedBytes: number;
+  rank: number | null;
+  todayBytes: number;
+  todayBonus: number;
+  todayReputation: number;
+}
+
+interface LeaderboardEntry {
+  rank: number;
+  peer: string;
+  bonusBalance: number;
+  reputation: number;
+  confirmedBytes: number;
+}
+
 interface Backend {
   listFiles(): Promise<FileInfo[]>;
   publishWithDialog(): Promise<FileInfo | null>;
   download(rootHash: string): Promise<void>;
   getPeers(): Promise<string[]>;
   getBalances(): Promise<[string, number][]>;
+  getSeederProfile(): Promise<SeederProfile>;
+  getLeaderboard(): Promise<LeaderboardEntry[]>;
   faucet(): Promise<number>;
   onProgress(cb: (e: ProgressEvent) => void): void;
   onDownloadComplete(cb: (e: CompletionEvent) => void): void;
@@ -58,6 +79,8 @@ async function tauriBackend(): Promise<Backend> {
     download: (rootHash) => invoke<void>("download_file", { rootHash }),
     getPeers: () => invoke<string[]>("get_peers"),
     getBalances: () => invoke<[string, number][]>("get_balances"),
+    getSeederProfile: () => invoke<SeederProfile>("get_seeder_profile"),
+    getLeaderboard: () => invoke<LeaderboardEntry[]>("get_leaderboard", { limit: 50 }),
     faucet: () => invoke<number>("faucet"),
     onProgress: (cb) => {
       listen<ProgressEvent>("growl://progress", (e) => cb(e.payload));
@@ -83,6 +106,17 @@ const MOCK: FileInfo[] = [
   },
 ];
 
+const MOCK_PROFILE: SeederProfile = {
+  peer: "12D3KooWMockSeeder1111111111111111111111111111111111",
+  bonusBalance: 128,
+  reputation: 42,
+  confirmedBytes: 672 * 1024 * 1024,
+  rank: 1,
+  todayBytes: 96 * 1024 * 1024,
+  todayBonus: 96,
+  todayReputation: 6,
+};
+
 function mockBackend(): Backend {
   return {
     listFiles: async () => MOCK,
@@ -90,6 +124,23 @@ function mockBackend(): Backend {
     download: async () => {},
     getPeers: async () => [],
     getBalances: async () => [["12D3KooW…mock", 950]],
+    getSeederProfile: async () => MOCK_PROFILE,
+    getLeaderboard: async () => [
+      {
+        rank: 1,
+        peer: MOCK_PROFILE.peer,
+        bonusBalance: MOCK_PROFILE.bonusBalance,
+        reputation: MOCK_PROFILE.reputation,
+        confirmedBytes: MOCK_PROFILE.confirmedBytes,
+      },
+      {
+        rank: 2,
+        peer: "12D3KooWMockSeeder2222222222222222222222222222222222",
+        bonusBalance: 74,
+        reputation: 31,
+        confirmedBytes: 496 * 1024 * 1024,
+      },
+    ],
     faucet: async () => 1950,
     onProgress: () => {},
     onDownloadComplete: () => {},
@@ -158,15 +209,27 @@ export default function App() {
   const [files, setFiles] = useState<FileInfo[]>([]);
   const [peers, setPeers] = useState(0);
   const [balances, setBalances] = useState<[string, number][]>([]);
+  const [profile, setProfile] = useState<SeederProfile | null>(null);
+  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
   const [downloadHash, setDownloadHash] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     const b = backendRef.current;
     if (!b) return;
-    setFiles(await b.listFiles());
-    setPeers((await b.getPeers()).length);
-    setBalances(await b.getBalances());
+    const [nextFiles, nextPeers, nextBalances, nextProfile, nextLeaderboard] =
+      await Promise.all([
+        b.listFiles(),
+        b.getPeers(),
+        b.getBalances(),
+        b.getSeederProfile(),
+        b.getLeaderboard(),
+      ]);
+    setFiles(nextFiles);
+    setPeers(nextPeers.length);
+    setBalances(nextBalances);
+    setProfile(nextProfile);
+    setLeaderboard(nextLeaderboard);
   }, []);
 
   useEffect(() => {
@@ -267,6 +330,78 @@ export default function App() {
               <FileRow key={f.rootHash} file={f} onDownload={startDownload} />
             ))
           )}
+        </section>
+
+        <section className="rewards">
+          <div className="econ-header">
+            <div>
+              <h2>Бонусы и репутация</h2>
+              <p className="section-subtitle">Награды за подтверждённую раздачу обновлений</p>
+            </div>
+            {profile && <span className="rank-badge">Место {profile.rank ?? "—"}</span>}
+          </div>
+
+          {profile && (
+            <div className="profile-card">
+              <div className="profile-peer" title={profile.peer}>
+                {profile.peer.slice(0, 12)}…{profile.peer.slice(-8)}
+              </div>
+              <div className="stats-grid">
+                <div className="stat">
+                  <span className="stat-value">{profile.bonusBalance}</span>
+                  <span className="stat-label">бонусов</span>
+                </div>
+                <div className="stat">
+                  <span className="stat-value">{profile.reputation}</span>
+                  <span className="stat-label">репутация</span>
+                </div>
+                <div className="stat">
+                  <span className="stat-value">{formatSize(profile.confirmedBytes)}</span>
+                  <span className="stat-label">подтверждено</span>
+                </div>
+              </div>
+              <div className="today-line">
+                Сегодня: {formatSize(profile.todayBytes)} · +{profile.todayBonus} бонусов · +{profile.todayReputation} репутации
+              </div>
+            </div>
+          )}
+
+          <div className="leaderboard-wrap">
+            {leaderboard.length === 0 ? (
+              <p className="empty">Рейтинг появится после первой подтверждённой передачи.</p>
+            ) : (
+              <table className="leaderboard">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Сидер</th>
+                    <th>Репутация</th>
+                    <th>Бонусы</th>
+                    <th>Передано</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {leaderboard.map((row) => (
+                    <tr
+                      key={row.peer}
+                      className={row.peer === profile?.peer ? "current-seeder" : undefined}
+                    >
+                      <td>{row.rank}</td>
+                      <td className="account" title={row.peer}>
+                        {row.peer.slice(0, 10)}…{row.peer.slice(-6)}
+                      </td>
+                      <td className="amount">{row.reputation}</td>
+                      <td className="amount">{row.bonusBalance}</td>
+                      <td className="amount">{formatSize(row.confirmedBytes)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+          <p className="limits-note">
+            1 бонус / МиБ · 1 репутация / 16 МиБ · лимит 100 бонусов и 25 репутации в сутки
+          </p>
         </section>
 
         <section className="econ">
