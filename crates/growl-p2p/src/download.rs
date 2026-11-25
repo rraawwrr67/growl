@@ -72,7 +72,7 @@ pub async fn download_file(
             break;
         }
 
-        let peers = node.connected_peers().await;
+        let peers = candidate_peers(node, root_hash).await;
         if peers.is_empty() {
             info!("no peers, waiting...");
             if node.wait_for_peer(NO_PEER_TIMEOUT).await.is_none() {
@@ -164,12 +164,12 @@ fn load_local_manifest(store: &SharedStore, root_hash: &str) -> Option<Manifest>
     Manifest::from_json(&entry.manifest_json).ok()
 }
 
-/// Ask every known peer for the manifest until one answers.
+/// Ask every known provider for the manifest until one answers.
 async fn fetch_manifest(node: &Node, root_hash: &str) -> anyhow::Result<Manifest> {
     info!("fetching manifest for {root_hash}");
     let mut waited = false;
     loop {
-        let peers = node.connected_peers().await;
+        let peers = candidate_peers(node, root_hash).await;
         for peer in &peers {
             match node.get_manifest(*peer, root_hash).await {
                 Ok(Some(m)) => {
@@ -192,6 +192,18 @@ async fn fetch_manifest(node: &Node, root_hash: &str) -> anyhow::Result<Manifest
         }
         waited = true;
     }
+}
+
+/// Peers worth asking for content: DHT providers first, then every
+/// connected peer as a fallback (covers LANs where only mDNS works).
+async fn candidate_peers(node: &Node, root_hash: &str) -> Vec<libp2p::PeerId> {
+    let mut peers = node.find_providers(root_hash, Duration::from_secs(10)).await;
+    for p in node.connected_peers().await {
+        if !peers.contains(&p) {
+            peers.push(p);
+        }
+    }
+    peers
 }
 
 fn part_path_for(output: &Path) -> PathBuf {

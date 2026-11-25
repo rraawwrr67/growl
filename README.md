@@ -55,9 +55,21 @@ growl verify ./movie.mkv <root_hash>
 - [x] Протокол обмена: запрос манифеста и чанков (request-response, JSON)
 - [x] Параллельное скачивание с нескольких сидеров (16 запросов в полёте)
 - [x] Tauri-оболочка поверх `app/` (GUI: публикация, скачивание, прогресс, пиры)
-- [ ] Kademlia DHT вместо mDNS (выход за пределы локальной сети)
-- [ ] QUIC-транспорт, NAT traversal (DCUtR + relay)
+- [x] Kademlia DHT: provider-записи, bootstrap-ноды, работа без mDNS
+- [x] identify: обмен адресами для DHT
+- [ ] NAT traversal: DCUtR + Circuit Relay (нужен публичный relay-узел)
+- [ ] QUIC-транспорт
 - [ ] Бинарный формат чанков вместо hex-in-JSON (убрать 2× overhead)
+
+## DHT и bootstrap
+
+Сидеры публикуют в DHT provider-записи по root hash; скачивающие
+резолвят их через `get_providers`. mDNS можно отключить (`--no-mdns`)
+для чистой DHT-работы; для выхода в интернет укажите bootstrap-узел:
+
+```sh
+growl seed --bootstrap "/ip4/<ip>/tcp/4001/p2p/<PeerId>"
+```
 
 ## Десктоп-приложение
 

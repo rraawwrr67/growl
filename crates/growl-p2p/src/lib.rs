@@ -10,5 +10,5 @@ pub mod node;
 pub mod protocol;
 
 pub use download::{download_file, DownloadProgress};
-pub use node::{Node, NodeEvent};
+pub use node::{Node, NodeConfig, NodeEvent};
 pub use protocol::{GrowlRequest, GrowlResponse, PROTOCOL_NAME};

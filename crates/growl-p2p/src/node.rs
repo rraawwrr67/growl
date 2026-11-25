@@ -1,5 +1,12 @@
-//! The libp2p node: swarm setup, mDNS discovery, request serving and
-//! a command-based async API for the rest of the app.
+//! The libp2p node: swarm setup, discovery (mDNS + Kademlia DHT),
+//! request serving and a command-based async API for the rest of the app.
+//!
+//! Discovery layers:
+//! - mDNS finds peers on the local network (great for dev and LAN).
+//! - Kademlia DHT provides global content discovery: seeding nodes
+//!   publish *provider records* keyed by the content root hash, and
+//!   downloaders resolve those records to find who has the file.
+//! - `identify` feeds observed listen addresses into the DHT.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -7,8 +14,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::StreamExt;
+use libp2p::swarm::behaviour::toggle::Toggle;
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
-use libp2p::{mdns, noise, request_response, tcp, yamux, Multiaddr, PeerId, StreamProtocol, Swarm};
+use libp2p::{
+    identify, kad, mdns, multiaddr::Protocol, noise, request_response, tcp, yamux, Multiaddr,
+    PeerId, StreamProtocol, Swarm,
+};
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
@@ -20,10 +31,27 @@ use crate::protocol::{GrowlRequest, GrowlResponse, PROTOCOL_NAME};
 /// Shared handle to the local store (rusqlite Connection is Send, not Sync).
 pub type SharedStore = Arc<Mutex<Store>>;
 
+/// How often we retry provider announcements that failed because the
+/// routing table was empty (e.g. node started before any peer was known).
+const REANNOUNCE_INTERVAL: Duration = Duration::from_secs(30);
+
 #[derive(NetworkBehaviour)]
 pub struct GrowlBehaviour {
-    mdns: mdns::tokio::Behaviour,
+    mdns: Toggle<mdns::tokio::Behaviour>,
+    kad: kad::Behaviour<kad::store::MemoryStore>,
+    identify: identify::Behaviour,
     exchange: request_response::json::Behaviour<GrowlRequest, GrowlResponse>,
+}
+
+/// Startup options for a node.
+#[derive(Debug, Clone, Default)]
+pub struct NodeConfig {
+    /// TCP port to listen on (0 = OS-assigned).
+    pub port: u16,
+    /// Bootstrap peers as multiaddrs, e.g. "/ip4/1.2.3.4/tcp/4001/p2p/<PeerId>".
+    pub bootstrap: Vec<String>,
+    /// Enable mDNS local-network discovery (default true).
+    pub mdns: bool,
 }
 
 /// Events the node surfaces to the UI/CLI layer.
@@ -49,12 +77,24 @@ enum Command {
     ConnectedPeers {
         reply: oneshot::Sender<Vec<PeerId>>,
     },
+    StartProviding {
+        root_hash: String,
+    },
+    FindProviders {
+        root_hash: String,
+        reply: oneshot::Sender<Vec<PeerId>>,
+    },
     Shutdown,
 }
 
 enum PendingKind {
     Manifest(oneshot::Sender<Result<Option<Manifest>, String>>),
     Chunk(oneshot::Sender<Result<Option<Vec<u8>>, String>>),
+}
+
+struct ProviderSearch {
+    providers: HashSet<PeerId>,
+    reply: oneshot::Sender<Vec<PeerId>>,
 }
 
 /// A running P2P node. Owns the swarm event loop; interact with it
@@ -69,9 +109,12 @@ pub struct Node {
 }
 
 impl Node {
-    /// Build a node, start listening on TCP `port` (0 = OS-assigned) and
-    /// spawn the event loop. Serves every file registered in `store`.
-    pub async fn start(store: SharedStore, port: u16) -> anyhow::Result<Self> {
+    /// Build a node, start listening and spawn the event loop.
+    /// Serves every file registered in `store`.
+    pub async fn start(store: SharedStore, config: NodeConfig) -> anyhow::Result<Self> {
+        let bootstrap = config.bootstrap.clone();
+        let mdns_enabled = config.mdns;
+
         let mut swarm = libp2p::SwarmBuilder::with_new_identity()
             .with_tokio()
             .with_tcp(
@@ -81,19 +124,59 @@ impl Node {
             )?
             .with_behaviour(|key| {
                 let peer_id = key.public().to_peer_id();
-                let mdns = mdns::tokio::Behaviour::new(mdns::Config::default(), peer_id)
-                    .expect("mdns init");
+
+                let mdns_behaviour = if mdns_enabled {
+                    mdns::tokio::Behaviour::new(mdns::Config::default(), peer_id)
+                        .ok()
+                } else {
+                    None
+                };
+
+                let mut kad = kad::Behaviour::new(
+                    peer_id,
+                    kad::store::MemoryStore::new(peer_id),
+                );
+                // Server mode: we answer DHT queries and store provider records.
+                kad.set_mode(Some(kad::Mode::Server));
+
+                let identify = identify::Behaviour::new(identify::Config::new(
+                    "/growl/1.0.0".to_string(),
+                    key.public(),
+                ));
+
                 let exchange = request_response::json::Behaviour::new(
                     [(StreamProtocol::new(PROTOCOL_NAME), request_response::ProtocolSupport::Full)],
                     request_response::Config::default()
                         .with_request_timeout(Duration::from_secs(60)),
                 );
-                GrowlBehaviour { mdns, exchange }
+
+                GrowlBehaviour {
+                    mdns: Toggle::from(mdns_behaviour),
+                    kad,
+                    identify,
+                    exchange,
+                }
             })?
             .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(120)))
             .build();
 
-        swarm.listen_on(format!("/ip4/0.0.0.0/tcp/{port}").parse()?)?;
+        swarm.listen_on(format!("/ip4/0.0.0.0/tcp/{}", config.port).parse()?)?;
+
+        // Feed bootstrap peers into the DHT and boot it.
+        for addr_str in &bootstrap {
+            match parse_bootstrap_addr(addr_str) {
+                Ok((peer, addr)) => {
+                    info!("bootstrap peer: {peer} at {addr}");
+                    swarm.behaviour_mut().kad.add_address(&peer, addr);
+                }
+                Err(e) => warn!("invalid bootstrap address {addr_str:?}: {e}"),
+            }
+        }
+        if !bootstrap.is_empty() {
+            if let Err(e) = swarm.behaviour_mut().kad.bootstrap() {
+                warn!("kad bootstrap failed: {e:?}");
+            }
+        }
 
         let peer_id = *swarm.local_peer_id();
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
@@ -114,7 +197,7 @@ impl Node {
         self.event_tx.subscribe()
     }
 
-    /// Currently known peers (discovered via mDNS and still connected/known).
+    /// Currently known peers.
     pub async fn connected_peers(&self) -> Vec<PeerId> {
         let (tx, rx) = oneshot::channel();
         let _ = self.cmd_tx.send(Command::ConnectedPeers { reply: tx }).await;
@@ -174,6 +257,37 @@ impl Node {
         rx.await.map_err(|_| "node is down".to_string())?
     }
 
+    /// Announce in the DHT that we provide `root_hash`.
+    pub async fn start_providing(&self, root_hash: &str) {
+        let _ = self
+            .cmd_tx
+            .send(Command::StartProviding {
+                root_hash: root_hash.to_string(),
+            })
+            .await;
+    }
+
+    /// Find providers of `root_hash` via the DHT (waits until the query
+    /// finishes or `timeout` elapses, whichever comes first).
+    pub async fn find_providers(&self, root_hash: &str, timeout: Duration) -> Vec<PeerId> {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(Command::FindProviders {
+                root_hash: root_hash.to_string(),
+                reply: tx,
+            })
+            .await
+            .is_err()
+        {
+            return vec![];
+        }
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(providers)) => providers,
+            _ => vec![],
+        }
+    }
+
     /// Stop the node.
     pub async fn shutdown(self) {
         let _ = self.cmd_tx.send(Command::Shutdown).await;
@@ -184,6 +298,28 @@ impl Node {
     }
 }
 
+/// "/ip4/1.2.3.4/tcp/4001/p2p/<PeerId>" -> (PeerId, "/ip4/1.2.3.4/tcp/4001")
+fn parse_bootstrap_addr(s: &str) -> anyhow::Result<(PeerId, Multiaddr)> {
+    let mut addr: Multiaddr = s.parse()?;
+    let mut peer = None;
+    // Strip a trailing /p2p/<PeerId> (possibly several) from the address.
+    while let Some(proto) = addr.pop() {
+        if let Protocol::P2p(id) = proto {
+            peer = Some(id);
+        } else {
+            addr.push(proto);
+            break;
+        }
+    }
+    let peer = peer.ok_or_else(|| anyhow::anyhow!("missing /p2p/<PeerId> suffix"))?;
+    Ok((peer, addr))
+}
+
+fn kad_key(root_hash: &str) -> Option<kad::RecordKey> {
+    let bytes = hex::decode(root_hash).ok()?;
+    Some(kad::RecordKey::new(&bytes))
+}
+
 async fn event_loop(
     mut swarm: Swarm<GrowlBehaviour>,
     store: SharedStore,
@@ -192,6 +328,13 @@ async fn event_loop(
 ) {
     let mut peers: HashSet<PeerId> = HashSet::new();
     let mut pending: HashMap<request_response::OutboundRequestId, PendingKind> = HashMap::new();
+    let mut provider_searches: HashMap<kad::QueryId, ProviderSearch> = HashMap::new();
+    /// Content we want to announce; retried until the DHT accepts it.
+    let mut to_announce: HashSet<String> = HashSet::new();
+    /// In-flight start_providing queries -> root hash.
+    let mut announce_queries: HashMap<kad::QueryId, String> = HashMap::new();
+    let mut reannounce = tokio::time::interval(REANNOUNCE_INTERVAL);
+    reannounce.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -214,10 +357,34 @@ async fn event_loop(
                     Command::ConnectedPeers { reply } => {
                         let _ = reply.send(peers.iter().copied().collect());
                     }
+                    Command::StartProviding { root_hash } => {
+                        announce(&mut swarm, &mut to_announce, &mut announce_queries, &root_hash);
+                    }
+                    Command::FindProviders { root_hash, reply } => {
+                        match kad_key(&root_hash) {
+                            Some(key) => {
+                                let id = swarm.behaviour_mut().kad.get_providers(key);
+                                provider_searches.insert(id, ProviderSearch {
+                                    providers: HashSet::new(),
+                                    reply,
+                                });
+                            }
+                            None => {
+                                let _ = reply.send(vec![]);
+                            }
+                        }
+                    }
                     Command::Shutdown => {
                         info!("node shutting down");
                         return;
                     }
+                }
+            }
+
+            _ = reannounce.tick() => {
+                let pending_announces: Vec<String> = to_announce.iter().cloned().collect();
+                for root_hash in pending_announces {
+                    announce(&mut swarm, &mut to_announce, &mut announce_queries, &root_hash);
                 }
             }
 
@@ -228,10 +395,23 @@ async fn event_loop(
                         let _ = event_tx.send(NodeEvent::Listening { address });
                     }
 
+                    SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                        if peers.insert(peer_id) {
+                            let _ = event_tx.send(NodeEvent::PeerDiscovered { peer: peer_id });
+                        }
+                    }
+
+                    SwarmEvent::ConnectionClosed { peer_id, .. } => {
+                        // Keep the peer known if mDNS still sees it; the DHT
+                        // will rediscover it anyway. Only surface expiry via mDNS.
+                        debug!("connection closed to {peer_id}");
+                    }
+
                     SwarmEvent::Behaviour(GrowlBehaviourEvent::Mdns(mdns::Event::Discovered(list))) => {
                         for (peer, addr) in list {
                             debug!("mDNS discovered {peer} at {addr}");
-                            swarm.add_peer_address(peer, addr);
+                            swarm.add_peer_address(peer, addr.clone());
+                            swarm.behaviour_mut().kad.add_address(&peer, addr);
                             if peers.insert(peer) {
                                 let _ = event_tx.send(NodeEvent::PeerDiscovered { peer });
                             }
@@ -242,6 +422,72 @@ async fn event_loop(
                         for (peer, _) in list {
                             if peers.remove(&peer) {
                                 let _ = event_tx.send(NodeEvent::PeerExpired { peer });
+                            }
+                        }
+                    }
+
+                    SwarmEvent::Behaviour(GrowlBehaviourEvent::Identify(
+                        identify::Event::Received { peer_id, info, .. },
+                    )) => {
+                        debug!("identify from {peer_id}: {} addrs", info.listen_addrs.len());
+                        for addr in info.listen_addrs {
+                            swarm.behaviour_mut().kad.add_address(&peer_id, addr);
+                        }
+                    }
+
+                    SwarmEvent::Behaviour(GrowlBehaviourEvent::Kad(kad::Event::OutboundQueryProgressed {
+                        id,
+                        result: kad::QueryResult::GetProviders(result),
+                        ..
+                    })) => {
+                        match result {
+                            Ok(kad::GetProvidersOk::FoundProviders { providers, .. }) => {
+                                if let Some(search) = provider_searches.get_mut(&id) {
+                                    search.providers.extend(providers);
+                                }
+                            }
+                            Ok(kad::GetProvidersOk::FinishedWithNoAdditionalRecord { .. }) => {
+                                if let Some(search) = provider_searches.remove(&id) {
+                                    let _ = search.reply.send(search.providers.into_iter().collect());
+                                }
+                            }
+                            Err(e) => {
+                                debug!("get_providers failed: {e:?}");
+                                if let Some(search) = provider_searches.remove(&id) {
+                                    let _ = search.reply.send(search.providers.into_iter().collect());
+                                }
+                            }
+                        }
+                    }
+
+                    SwarmEvent::Behaviour(GrowlBehaviourEvent::Kad(kad::Event::RoutingUpdated {
+                        peer, ..
+                    })) => {
+                        debug!("kad routing updated with {peer}");
+                        if peers.insert(peer) {
+                            let _ = event_tx.send(NodeEvent::PeerDiscovered { peer });
+                        }
+                        // New DHT peer — retry any pending announcements.
+                        let pending_announces: Vec<String> = to_announce.iter().cloned().collect();
+                        for root_hash in pending_announces {
+                            announce(&mut swarm, &mut to_announce, &mut announce_queries, &root_hash);
+                        }
+                    }
+
+                    SwarmEvent::Behaviour(GrowlBehaviourEvent::Kad(kad::Event::OutboundQueryProgressed {
+                        id,
+                        result: kad::QueryResult::StartProviding(result),
+                        ..
+                    })) => {
+                        if let Some(root_hash) = announce_queries.remove(&id) {
+                            match result {
+                                Ok(_) => {
+                                    info!("provider record stored for {root_hash}");
+                                    to_announce.remove(&root_hash);
+                                }
+                                Err(e) => {
+                                    debug!("provider query for {root_hash} failed: {e:?}, will retry");
+                                }
                             }
                         }
                     }
@@ -283,6 +529,30 @@ async fn event_loop(
                     _ => {}
                 }
             }
+        }
+    }
+}
+
+/// Publish a provider record; the record stays queued in `to_announce`
+/// until the DHT confirms the query succeeded (or is retried on failure).
+fn announce(
+    swarm: &mut Swarm<GrowlBehaviour>,
+    to_announce: &mut HashSet<String>,
+    announce_queries: &mut HashMap<kad::QueryId, String>,
+    root_hash: &str,
+) {
+    let Some(key) = kad_key(root_hash) else {
+        warn!("cannot announce invalid root hash {root_hash}");
+        return;
+    };
+    to_announce.insert(root_hash.to_string());
+    match swarm.behaviour_mut().kad.start_providing(key) {
+        Ok(query_id) => {
+            debug!("provider record query started for {root_hash}");
+            announce_queries.insert(query_id, root_hash.to_string());
+        }
+        Err(e) => {
+            warn!("cannot announce {root_hash} yet: {e:?} (will retry)");
         }
     }
 }

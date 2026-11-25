@@ -57,6 +57,13 @@ enum Command {
         /// TCP port to listen on (0 = pick a free port).
         #[arg(long, default_value = "0")]
         port: u16,
+        /// DHT bootstrap peer, e.g. /ip4/1.2.3.4/tcp/4001/p2p/<PeerId>.
+        /// Can be passed multiple times.
+        #[arg(long)]
+        bootstrap: Vec<String>,
+        /// Disable mDNS local discovery (pure DHT mode).
+        #[arg(long)]
+        no_mdns: bool,
     },
     /// Download a file from the swarm by its content ID.
     Download {
@@ -68,6 +75,12 @@ enum Command {
         /// TCP port to listen on (0 = pick a free port).
         #[arg(long, default_value = "0")]
         port: u16,
+        /// DHT bootstrap peer, e.g. /ip4/1.2.3.4/tcp/4001/p2p/<PeerId>.
+        #[arg(long)]
+        bootstrap: Vec<String>,
+        /// Disable mDNS local discovery (pure DHT mode).
+        #[arg(long)]
+        no_mdns: bool,
     },
 }
 
@@ -189,7 +202,7 @@ async fn main() -> Result<()> {
             println!("OK: all {} chunks and the Merkle root match.", chunks.len());
         }
 
-        Command::Seed { port } => {
+        Command::Seed { port, bootstrap, no_mdns } => {
             let files = store.list_files()?;
             let seeding: Vec<_> = files.iter().filter(|f| f.role == FileRole::Seeding).collect();
             if seeding.is_empty() {
@@ -202,7 +215,17 @@ async fn main() -> Result<()> {
             }
 
             let shared = Arc::new(Mutex::new(store));
-            let node = Node::start(shared, port).await?;
+            let node = Node::start(
+                shared,
+                growl_p2p::NodeConfig { port, bootstrap, mdns: !no_mdns },
+            )
+            .await?;
+
+            // Announce every seeded file in the DHT.
+            for f in &seeding {
+                node.start_providing(&f.root_hash).await;
+            }
+
             println!();
             println!("Peer ID: {}", node.peer_id);
             println!("Node is up. Press Ctrl+C to stop.");
@@ -225,9 +248,13 @@ async fn main() -> Result<()> {
             }
         }
 
-        Command::Download { root_hash, output, port } => {
+        Command::Download { root_hash, output, port, bootstrap, no_mdns } => {
             let shared = Arc::new(Mutex::new(store));
-            let node = Node::start(shared.clone(), port).await?;
+            let node = Node::start(
+                shared.clone(),
+                growl_p2p::NodeConfig { port, bootstrap, mdns: !no_mdns },
+            )
+            .await?;
             println!("Peer ID: {}", node.peer_id);
             println!("Looking for peers with content {}...", &root_hash[..16.min(root_hash.len())]);
 

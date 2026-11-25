@@ -61,18 +61,27 @@ fn list_files(state: State<AppState>) -> Result<Vec<FileInfo>, String> {
 }
 
 #[tauri::command]
-fn publish_file(state: State<AppState>, path: String) -> Result<FileInfo, String> {
+async fn publish_file(state: State<'_, AppState>, path: String) -> Result<FileInfo, String> {
     let path = PathBuf::from(&path);
     let manifest = Manifest::from_file(&path).map_err(|e| e.to_string())?;
     let manifests_dir = state.data_dir.join("manifests");
     manifest.save_to(&manifests_dir).map_err(|e| e.to_string())?;
 
-    let store = state.store.lock().map_err(|e| e.to_string())?;
-    store
-        .upsert_file(&manifest, FileRole::Seeding, &path)
-        .map_err(|e| e.to_string())?;
-    let entry = store.get_file(&manifest.root_hash).map_err(|e| e.to_string())?;
-    Ok(file_info(&store, &entry))
+    let info = {
+        let store = state.store.lock().map_err(|e| e.to_string())?;
+        store
+            .upsert_file(&manifest, FileRole::Seeding, &path)
+            .map_err(|e| e.to_string())?;
+        let entry = store.get_file(&manifest.root_hash).map_err(|e| e.to_string())?;
+        file_info(&store, &entry)
+    };
+
+    // Announce the new content in the DHT.
+    if let Some(node) = state.node.lock().await.as_ref() {
+        node.start_providing(&manifest.root_hash).await;
+    }
+
+    Ok(info)
 }
 
 #[tauri::command]
@@ -156,8 +165,15 @@ pub fn run() {
             let store = Store::open(&data_dir.join("state.db")).expect("open store");
             let store: growl_p2p::node::SharedStore = Arc::new(Mutex::new(store));
 
-            let node = tauri::async_runtime::block_on(Node::start(store.clone(), 0))
-                .expect("start P2P node");
+            let node = tauri::async_runtime::block_on(Node::start(
+                store.clone(),
+                growl_p2p::NodeConfig {
+                    port: 0,
+                    bootstrap: vec![],
+                    mdns: true,
+                },
+            ))
+            .expect("start P2P node");
             tracing::info!("P2P node started: {}", node.peer_id);
 
             // Forward node events to the frontend.
