@@ -145,6 +145,29 @@ async fn download_file(
     Ok(())
 }
 
+#[tauri::command]
+fn get_balances(state: State<AppState>) -> Result<Vec<(String, i64)>, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.all_balances().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn faucet(state: State<'_, AppState>) -> Result<i64, String> {
+    let peer = {
+        let node = state.node.lock().await;
+        node.as_ref().map(|n| n.peer_id.to_string()).ok_or("node not running")?
+    };
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    store.credit(&peer, 1000).map_err(|e| e.to_string())?;
+    store.balance(&peer).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_receipt_count(state: State<AppState>, root_hash: String) -> Result<usize, String> {
+    let store = state.store.lock().map_err(|e| e.to_string())?;
+    Ok(store.receipts_for(&root_hash).map_err(|e| e.to_string())?.len())
+}
+
 pub fn run() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -171,6 +194,7 @@ pub fn run() {
                     port: 0,
                     bootstrap: vec![],
                     mdns: true,
+                    identity_path: Some(data_dir.join("identity.key")),
                 },
             ))
             .expect("start P2P node");
@@ -209,6 +233,9 @@ pub fn run() {
             get_peers,
             get_peer_id,
             download_file,
+            get_balances,
+            faucet,
+            get_receipt_count,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Growl");

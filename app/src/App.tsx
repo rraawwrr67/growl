@@ -31,6 +31,8 @@ interface Backend {
   publishWithDialog(): Promise<FileInfo | null>;
   download(rootHash: string): Promise<void>;
   getPeers(): Promise<string[]>;
+  getBalances(): Promise<[string, number][]>;
+  faucet(): Promise<number>;
   onProgress(cb: (e: ProgressEvent) => void): void;
   onPeerChange(cb: () => void): void;
 }
@@ -48,6 +50,8 @@ async function tauriBackend(): Promise<Backend> {
     },
     download: (rootHash) => invoke<void>("download_file", { rootHash }),
     getPeers: () => invoke<string[]>("get_peers"),
+    getBalances: () => invoke<[string, number][]>("get_balances"),
+    faucet: () => invoke<number>("faucet"),
     onProgress: (cb) => {
       listen<ProgressEvent>("growl://progress", (e) => cb(e.payload));
     },
@@ -75,6 +79,8 @@ function mockBackend(): Backend {
     publishWithDialog: async () => null,
     download: async () => {},
     getPeers: async () => [],
+    getBalances: async () => [["12D3KooW…mock", 950]],
+    faucet: async () => 1950,
     onProgress: () => {},
     onPeerChange: () => {},
   };
@@ -140,6 +146,7 @@ export default function App() {
   const backendRef = useRef<Backend | null>(null);
   const [files, setFiles] = useState<FileInfo[]>([]);
   const [peers, setPeers] = useState(0);
+  const [balances, setBalances] = useState<[string, number][]>([]);
   const [downloadHash, setDownloadHash] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -148,6 +155,7 @@ export default function App() {
     if (!b) return;
     setFiles(await b.listFiles());
     setPeers((await b.getPeers()).length);
+    setBalances(await b.getBalances());
   }, []);
 
   useEffect(() => {
@@ -185,6 +193,14 @@ export default function App() {
     } catch (e) {
       setNotice(`Ошибка: ${String(e)}`);
     }
+  };
+
+  const mintFaucet = async () => {
+    const b = backendRef.current;
+    if (!b || !isTauri) return;
+    const balance = await b.faucet();
+    setNotice(`Получено 1000 тестовых единиц. Баланс: ${balance}`);
+    refresh();
   };
 
   return (
@@ -233,6 +249,29 @@ export default function App() {
             files.map((f) => (
               <FileRow key={f.rootHash} file={f} onDownload={startDownload} />
             ))
+          )}
+        </section>
+
+        <section className="econ">
+          <div className="econ-header">
+            <h2>Экономика (тест)</h2>
+            <button className="row-btn" onClick={mintFaucet}>
+              +1000 (faucet)
+            </button>
+          </div>
+          {balances.length === 0 ? (
+            <p className="empty">Балансов пока нет.</p>
+          ) : (
+            <table className="balances">
+              <tbody>
+                {balances.map(([account, balance]) => (
+                  <tr key={account}>
+                    <td className="account">{account}</td>
+                    <td className="amount">{balance}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           )}
         </section>
       </main>

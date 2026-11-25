@@ -52,6 +52,42 @@ enum Command {
         /// Hex root hash of the manifest to check against.
         root_hash: String,
     },
+    /// Mint test currency to an account (default: this node's peer id).
+    Faucet {
+        /// Amount to mint.
+        #[arg(long, default_value = "1000")]
+        amount: i64,
+        /// Account to credit (default: this node's peer id).
+        #[arg(long)]
+        account: Option<String>,
+    },
+    /// Test purchase: split the price 90/10 (author / distribution pool).
+    Buy {
+        /// Hex root hash of the content.
+        root_hash: String,
+        /// Price in test units.
+        #[arg(long, default_value = "100")]
+        price: u64,
+        /// Buyer account (default: "buyer").
+        #[arg(long, default_value = "buyer")]
+        buyer: String,
+        /// Author account to credit with 90% (default: "author").
+        #[arg(long, default_value = "author")]
+        author: String,
+    },
+    /// Show receipts (proof of transfer) for a content ID.
+    Ledger {
+        /// Hex root hash (omit to list all).
+        root_hash: Option<String>,
+    },
+    /// Distribute the unsettled pool of a purchase among seeders
+    /// proportionally to receipt-confirmed bytes.
+    Settle {
+        /// Hex root hash of the purchased content.
+        root_hash: String,
+    },
+    /// Show test-currency balances.
+    Balance,
     /// Run a P2P node that serves every published file to the swarm.
     Seed {
         /// TCP port to listen on (0 = pick a free port).
@@ -87,6 +123,15 @@ enum Command {
 fn open_store(data_dir: &std::path::Path) -> Result<Store> {
     let db = data_dir.join("state.db");
     Ok(Store::open(&db)?)
+}
+
+/// Shorten a peer id for display: keep head and tail.
+fn short_peer(peer: &str) -> String {
+    if peer.len() <= 16 {
+        peer.to_string()
+    } else {
+        format!("{}…{}", &peer[..8], &peer[peer.len() - 4..])
+    }
 }
 
 #[tokio::main]
@@ -217,7 +262,12 @@ async fn main() -> Result<()> {
             let shared = Arc::new(Mutex::new(store));
             let node = Node::start(
                 shared,
-                growl_p2p::NodeConfig { port, bootstrap, mdns: !no_mdns },
+                growl_p2p::NodeConfig {
+                    port,
+                    bootstrap,
+                    mdns: !no_mdns,
+                    identity_path: Some(cli.data_dir.join("identity.key")),
+                },
             )
             .await?;
 
@@ -252,7 +302,12 @@ async fn main() -> Result<()> {
             let shared = Arc::new(Mutex::new(store));
             let node = Node::start(
                 shared.clone(),
-                growl_p2p::NodeConfig { port, bootstrap, mdns: !no_mdns },
+                growl_p2p::NodeConfig {
+                    port,
+                    bootstrap,
+                    mdns: !no_mdns,
+                    identity_path: Some(cli.data_dir.join("identity.key")),
+                },
             )
             .await?;
             println!("Peer ID: {}", node.peer_id);
@@ -290,6 +345,110 @@ async fn main() -> Result<()> {
                 started.elapsed()
             );
             node.shutdown().await;
+        }
+
+        Command::Faucet { amount, account } => {
+            // Default account: this node's identity (peer id).
+            let account = match account {
+                Some(a) => a,
+                None => growl_p2p::peer_id_at(&cli.data_dir.join("identity.key"))?,
+            };
+            store.credit(&account, amount)?;
+            println!("Minted {amount} to {account}");
+            println!("Balance: {}", store.balance(&account)?);
+        }
+
+        Command::Buy { root_hash, price, buyer, author } => {
+            let (author_share, pool) = growl_econ::split_price(price);
+            let id = store.record_purchase(&root_hash, &buyer, price, author_share, pool)?;
+            store.credit(&author, author_share as i64)?;
+            println!("Purchase #{id} recorded:");
+            println!("  Content:  {}...", &root_hash[..16.min(root_hash.len())]);
+            println!("  Price:    {price}");
+            println!("  Author:   {author_share} (90%) -> credited to '{author}'");
+            println!("  Pool:     {pool} (10%) -> locked until `growl settle`");
+            println!("  Buyer:    '{buyer}' balance is now {}", store.balance(&buyer)?);
+        }
+
+        Command::Ledger { root_hash } => {
+            let roots: Vec<String> = match root_hash {
+                Some(r) => vec![r],
+                None => store.list_files()?.into_iter().map(|f| f.root_hash).collect(),
+            };
+            let mut any = false;
+            for root in roots {
+                let receipts = store.receipts_for(&root)?;
+                if receipts.is_empty() {
+                    continue;
+                }
+                any = true;
+                println!("Content {}...", &root[..16.min(root.len())]);
+                println!("  {:>6} {:>10} {:>8} {:>9}  {}", "CHUNK", "BYTES", "DIR", "SEEDER", "DOWNLOADER");
+                for r in receipts {
+                    println!(
+                        "  {:>6} {:>10} {:>8} {:>9}  {}",
+                        r.chunk_index,
+                        r.bytes,
+                        r.direction.as_str(),
+                        short_peer(&r.seeder_peer),
+                        short_peer(&r.downloader_peer),
+                    );
+                }
+            }
+            if !any {
+                println!("No receipts yet. Receipts appear when chunks are downloaded.");
+            }
+        }
+
+        Command::Settle { root_hash } => {
+            let purchase = store
+                .unsettled_purchase(&root_hash)?
+                .ok_or_else(|| anyhow::anyhow!("no unsettled purchase for this content"))?;
+            let contribs = store.contributions(&root_hash)?;
+            if contribs.is_empty() {
+                println!("No received receipts yet — nothing to distribute.");
+                return Ok(());
+            }
+            let pairs: Vec<(String, u64)> = contribs
+                .iter()
+                .map(|c| (c.seeder_peer.clone(), c.bytes))
+                .collect();
+            let payouts = growl_econ::distribute_pool(purchase.pool, &pairs);
+
+            let with_bytes: Vec<(String, u64, u64)> = payouts
+                .iter()
+                .map(|(peer, amount)| {
+                    let bytes = pairs.iter().find(|(p, _)| p == peer).map(|(_, b)| *b).unwrap_or(0);
+                    (peer.clone(), bytes, *amount)
+                })
+                .collect();
+            store.settle_purchase(purchase.id, &with_bytes)?;
+
+            println!(
+                "Settled purchase #{} (pool {}):",
+                purchase.id, purchase.pool
+            );
+            let mut total = 0u64;
+            for (peer, bytes, amount) in &with_bytes {
+                println!("  {} -> {} units ({} bytes served)", short_peer(peer), amount, bytes);
+                total += amount;
+            }
+            println!(
+                "  remainder stays in pool: {}",
+                purchase.pool - total
+            );
+        }
+
+        Command::Balance => {
+            let balances = store.all_balances()?;
+            if balances.is_empty() {
+                println!("No balances yet. Use `growl faucet` to mint test units.");
+                return Ok(());
+            }
+            println!("{:<60} {:>10}", "ACCOUNT", "BALANCE");
+            for (account, balance) in balances {
+                println!("{:<60} {:>10}", account, balance);
+            }
         }
     }
 

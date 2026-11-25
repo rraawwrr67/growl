@@ -24,6 +24,8 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use growl_core::Manifest;
+use growl_econ::Receipt;
+use growl_store::econ::ReceiptDirection;
 use growl_store::Store;
 
 use crate::protocol::{GrowlRequest, GrowlResponse, PROTOCOL_NAME};
@@ -52,6 +54,9 @@ pub struct NodeConfig {
     pub bootstrap: Vec<String>,
     /// Enable mDNS local-network discovery (default true).
     pub mdns: bool,
+    /// Where the node identity (Ed25519 keypair) is persisted. Stable
+    /// identity matters for the economy: receipts reference peer ids.
+    pub identity_path: Option<PathBuf>,
 }
 
 /// Events the node surfaces to the UI/CLI layer.
@@ -74,6 +79,10 @@ enum Command {
         index: u64,
         reply: oneshot::Sender<Result<Option<Vec<u8>>, String>>,
     },
+    SubmitReceipt {
+        peer: PeerId,
+        receipt: Receipt,
+    },
     ConnectedPeers {
         reply: oneshot::Sender<Vec<PeerId>>,
     },
@@ -90,6 +99,8 @@ enum Command {
 enum PendingKind {
     Manifest(oneshot::Sender<Result<Option<Manifest>, String>>),
     Chunk(oneshot::Sender<Result<Option<Vec<u8>>, String>>),
+    /// Fire-and-forget receipt delivery.
+    Receipt,
 }
 
 struct ProviderSearch {
@@ -103,6 +114,7 @@ struct ProviderSearch {
 #[derive(Clone)]
 pub struct Node {
     pub peer_id: PeerId,
+    identity: libp2p::identity::Keypair,
     cmd_tx: mpsc::Sender<Command>,
     event_tx: tokio::sync::broadcast::Sender<NodeEvent>,
     task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -114,8 +126,10 @@ impl Node {
     pub async fn start(store: SharedStore, config: NodeConfig) -> anyhow::Result<Self> {
         let bootstrap = config.bootstrap.clone();
         let mdns_enabled = config.mdns;
+        let identity = load_or_generate_identity(config.identity_path.as_deref())?;
+        let peer_id = identity.public().to_peer_id();
 
-        let mut swarm = libp2p::SwarmBuilder::with_new_identity()
+        let mut swarm = libp2p::SwarmBuilder::with_existing_identity(identity.clone())
             .with_tokio()
             .with_tcp(
                 tcp::Config::default(),
@@ -186,10 +200,16 @@ impl Node {
 
         Ok(Node {
             peer_id,
+            identity,
             cmd_tx,
             event_tx,
             task: Arc::new(Mutex::new(Some(task))),
         })
+    }
+
+    /// The node's persistent identity (used to sign receipts).
+    pub fn identity(&self) -> &libp2p::identity::Keypair {
+        &self.identity
     }
 
     /// Subscribe to node events (new listen addresses, peer discovery).
@@ -257,6 +277,14 @@ impl Node {
         rx.await.map_err(|_| "node is down".to_string())?
     }
 
+    /// Deliver a signed receipt to `peer` (fire-and-forget).
+    pub async fn submit_receipt(&self, peer: PeerId, receipt: Receipt) {
+        let _ = self
+            .cmd_tx
+            .send(Command::SubmitReceipt { peer, receipt })
+            .await;
+    }
+
     /// Announce in the DHT that we provide `root_hash`.
     pub async fn start_providing(&self, root_hash: &str) {
         let _ = self
@@ -296,6 +324,12 @@ impl Node {
             let _ = task.await;
         }
     }
+}
+
+/// Peer id string of the identity persisted at `path` (generated if absent).
+pub fn peer_id_at(path: &std::path::Path) -> anyhow::Result<String> {
+    let key = load_or_generate_identity(Some(path))?;
+    Ok(key.public().to_peer_id().to_string())
 }
 
 /// "/ip4/1.2.3.4/tcp/4001/p2p/<PeerId>" -> (PeerId, "/ip4/1.2.3.4/tcp/4001")
@@ -353,6 +387,13 @@ async fn event_loop(
                             GrowlRequest::GetChunk { root_hash, index },
                         );
                         pending.insert(id, PendingKind::Chunk(reply));
+                    }
+                    Command::SubmitReceipt { peer, receipt } => {
+                        let id = swarm
+                            .behaviour_mut()
+                            .exchange
+                            .send_request(&peer, GrowlRequest::SubmitReceipt { receipt });
+                        pending.insert(id, PendingKind::Receipt);
                     }
                     Command::ConnectedPeers { reply } => {
                         let _ = reply.send(peers.iter().copied().collect());
@@ -496,7 +537,7 @@ async fn event_loop(
                         request_response::Event::Message { peer, message, .. },
                     )) => match message {
                         request_response::Message::Request { request, channel, .. } => {
-                            let response = serve_request(&store, request);
+                            let response = serve_request(&store, &peer, request);
                             if swarm.behaviour_mut().exchange.send_response(channel, response).is_err() {
                                 warn!("failed to send response to {peer}");
                             }
@@ -516,6 +557,9 @@ async fn event_loop(
                             match kind {
                                 PendingKind::Manifest(tx) => { let _ = tx.send(Err(msg)); }
                                 PendingKind::Chunk(tx) => { let _ = tx.send(Err(msg)); }
+                                PendingKind::Receipt => {
+                                    debug!("receipt delivery failed: {msg}");
+                                }
                             }
                         }
                     }
@@ -558,7 +602,7 @@ fn announce(
 }
 
 /// Answer an inbound request from the local store.
-fn serve_request(store: &SharedStore, request: GrowlRequest) -> GrowlResponse {
+fn serve_request(store: &SharedStore, peer: &PeerId, request: GrowlRequest) -> GrowlResponse {
     match request {
         GrowlRequest::GetManifest { root_hash } => {
             let entry = {
@@ -588,6 +632,59 @@ fn serve_request(store: &SharedStore, request: GrowlRequest) -> GrowlResponse {
                 None => GrowlResponse::NotFound,
             }
         }
+        GrowlRequest::SubmitReceipt { receipt } => {
+            handle_receipt(store, peer, receipt);
+            GrowlResponse::Ack
+        }
+    }
+}
+
+/// Validate and record an inbound receipt.
+///
+/// Checks: signature valid, the embedded key matches the claimed
+/// downloader, the claimed downloader is the peer actually talking to us,
+/// and the chunk hash matches our manifest (no credit for junk data).
+fn handle_receipt(store: &SharedStore, peer: &PeerId, receipt: Receipt) {
+    if receipt.verify().is_err() {
+        warn!("receipt from {peer}: bad signature, dropped");
+        return;
+    }
+    if receipt.downloader_peer != peer.to_string() {
+        warn!("receipt from {peer}: claims another downloader, dropped");
+        return;
+    }
+    let store = store.lock().unwrap();
+    let Ok(entry) = store.get_file(&receipt.root_hash) else {
+        debug!("receipt from {peer}: unknown content, dropped");
+        return;
+    };
+    let Ok(manifest) = Manifest::from_json(&entry.manifest_json) else {
+        return;
+    };
+    let expected = manifest
+        .chunk_hashes
+        .get(receipt.chunk_index as usize);
+    if expected != Some(&receipt.chunk_hash) {
+        warn!("receipt from {peer}: chunk hash mismatch, dropped");
+        return;
+    }
+    match store.record_receipt(
+        &receipt.root_hash,
+        receipt.chunk_index,
+        &receipt.chunk_hash,
+        receipt.bytes,
+        &receipt.seeder_peer,
+        &receipt.downloader_peer,
+        receipt.timestamp_ms,
+        &receipt.signature,
+        ReceiptDirection::Received,
+    ) {
+        Ok(true) => debug!(
+            "receipt recorded: chunk {} of {} from {}",
+            receipt.chunk_index, &receipt.root_hash[..8.min(8)], peer
+        ),
+        Ok(false) => debug!("duplicate receipt from {peer}, ignored"),
+        Err(e) => warn!("failed to store receipt: {e}"),
     }
 }
 
@@ -616,5 +713,29 @@ fn deliver_response(kind: PendingKind, response: GrowlResponse) {
         (PendingKind::Chunk(tx), _) => {
             let _ = tx.send(Ok(None));
         }
+        (PendingKind::Receipt, _) => {}
     }
+}
+
+/// Load the node identity from disk or generate and persist a new one.
+pub fn load_or_generate_identity(
+    path: Option<&std::path::Path>,
+) -> anyhow::Result<libp2p::identity::Keypair> {
+    use libp2p::identity::Keypair;
+    if let Some(path) = path {
+        if path.exists() {
+            let bytes = std::fs::read(path)?;
+            let key = Keypair::from_protobuf_encoding(&bytes)
+                .map_err(|e| anyhow::anyhow!("invalid identity file {}: {e}", path.display()))?;
+            return Ok(key);
+        }
+    }
+    let key = Keypair::generate_ed25519();
+    if let Some(path) = path {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(path, key.to_protobuf_encoding()?)?;
+    }
+    Ok(key)
 }

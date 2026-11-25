@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 growl-core.workspace = true
 growl-store.workspace = true
+growl-econ.workspace = true
 libp2p.workspace = true
 tokio.workspace = true
 futures.workspace = true

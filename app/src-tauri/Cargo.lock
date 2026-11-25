@@ -1752,12 +1752,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "growl-econ"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "libp2p-identity",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "growl-p2p"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures",
  "growl-core",
+ "growl-econ",
  "growl-store",
  "hex",
  "libp2p",

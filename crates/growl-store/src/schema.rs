@@ -20,4 +20,52 @@ CREATE TABLE IF NOT EXISTS chunks (
 
 CREATE INDEX IF NOT EXISTS idx_chunks_missing
     ON chunks(root_hash, have);
+
+-- Stage 2: transfer accounting and test economy.
+
+-- Signed receipts: one per (content, chunk, seeder, downloader) pair.
+-- direction: 'received' (we seeded, peer confirmed) or 'issued' (we
+-- downloaded, we signed for the seeder).
+CREATE TABLE IF NOT EXISTS receipts (
+    id              INTEGER PRIMARY KEY,
+    root_hash       TEXT NOT NULL,
+    chunk_index     INTEGER NOT NULL,
+    chunk_hash      TEXT NOT NULL,
+    bytes           INTEGER NOT NULL,
+    seeder_peer     TEXT NOT NULL,
+    downloader_peer TEXT NOT NULL,
+    timestamp_ms    INTEGER NOT NULL,
+    signature       TEXT NOT NULL,
+    direction       TEXT NOT NULL CHECK (direction IN ('received', 'issued')),
+    created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(root_hash, chunk_index, seeder_peer, downloader_peer)
+);
+
+-- Test purchases: price split into author share and distribution pool.
+CREATE TABLE IF NOT EXISTS purchases (
+    id            INTEGER PRIMARY KEY,
+    root_hash     TEXT NOT NULL,
+    buyer         TEXT NOT NULL,
+    price         INTEGER NOT NULL,
+    author_share  INTEGER NOT NULL,
+    pool          INTEGER NOT NULL,
+    settled       INTEGER NOT NULL DEFAULT 0,
+    created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Test-currency balances keyed by account (peer id or test name).
+CREATE TABLE IF NOT EXISTS balances (
+    account TEXT PRIMARY KEY,
+    balance INTEGER NOT NULL DEFAULT 0
+);
+
+-- Payouts executed during settlement (audit trail).
+CREATE TABLE IF NOT EXISTS payouts (
+    id          INTEGER PRIMARY KEY,
+    purchase_id INTEGER NOT NULL REFERENCES purchases(id),
+    peer        TEXT NOT NULL,
+    bytes       INTEGER NOT NULL,
+    amount      INTEGER NOT NULL,
+    created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
 "#;

@@ -198,3 +198,45 @@ body {
   font-size: 12px;
   color: var(--muted);
 }
+
+.econ {
+  margin-top: 32px;
+  border-top: 1px solid var(--border);
+  padding-top: 16px;
+}
+
+.econ-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.econ h2 {
+  font-size: 16px;
+  margin: 0;
+}
+
+.balances {
+  width: 100%;
+  margin-top: 10px;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.balances td {
+  padding: 6px 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.balances .account {
+  font-family: ui-monospace, monospace;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 480px;
+}
+
+.balances .amount {
+  text-align: right;
+  font-weight: 600;
+}

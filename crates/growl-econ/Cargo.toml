@@ -1,0 +1,12 @@
+[package]
+name = "growl-econ"
+description = "Transfer accounting, signed receipts and test-economy rules for Growl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libp2p-identity = { version = "0.2", features = ["ed25519", "peerid", "rand"] }
+serde.workspace = true
+hex.workspace = true
+thiserror.workspace = true

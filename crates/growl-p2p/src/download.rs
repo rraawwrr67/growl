@@ -97,13 +97,15 @@ pub async fn download_file(
             }
         }
 
-        while let Some((index, result)) = inflight.next().await {
+        while let Some((index, peer, result)) = inflight.next().await {
             match result {
                 Ok(data) => {
                     let expected = hash_from_hex(&manifest.chunk_hashes[index as usize])?;
                     match verify_chunk(index, &data, &expected) {
                         Ok(()) => {
                             write_chunk(&part_path, &manifest, index, &data)?;
+                            issue_receipt(node, store, &manifest, index, peer, data.len() as u64)
+                                .await;
                             let (have, total) = {
                                 let store = store.lock().unwrap();
                                 store.mark_chunk_have(root_hash, index)?;
@@ -150,12 +152,51 @@ async fn fetch_chunk(
     peer: libp2p::PeerId,
     root_hash: &str,
     index: u64,
-) -> (u64, Result<Vec<u8>, String>) {
+) -> (u64, libp2p::PeerId, Result<Vec<u8>, String>) {
     match node.get_chunk(peer, root_hash, index).await {
-        Ok(Some(data)) => (index, Ok(data)),
-        Ok(None) => (index, Err("peer does not have the chunk".into())),
-        Err(e) => (index, Err(e)),
+        Ok(Some(data)) => (index, peer, Ok(data)),
+        Ok(None) => (index, peer, Err("peer does not have the chunk".into())),
+        Err(e) => (index, peer, Err(e)),
     }
+}
+
+/// Sign and send a receipt for a verified chunk; keep a local copy.
+async fn issue_receipt(
+    node: &Node,
+    store: &SharedStore,
+    manifest: &Manifest,
+    index: u64,
+    seeder: libp2p::PeerId,
+    bytes: u64,
+) {
+    let draft = growl_econ::ReceiptDraft {
+        root_hash: manifest.root_hash.clone(),
+        chunk_index: index,
+        chunk_hash: manifest.chunk_hashes[index as usize].clone(),
+        bytes,
+        seeder_peer: seeder.to_string(),
+        timestamp_ms: growl_econ::now_ms(),
+    };
+    let Ok(receipt) = growl_econ::Receipt::sign(draft, node.identity()) else {
+        warn!("failed to sign receipt for chunk {index}");
+        return;
+    };
+    // Local copy (direction: issued) — our own accounting.
+    {
+        let store = store.lock().unwrap();
+        let _ = store.record_receipt(
+            &receipt.root_hash,
+            receipt.chunk_index,
+            &receipt.chunk_hash,
+            receipt.bytes,
+            &receipt.seeder_peer,
+            &receipt.downloader_peer,
+            receipt.timestamp_ms,
+            &receipt.signature,
+            growl_store::econ::ReceiptDirection::Issued,
+        );
+    }
+    node.submit_receipt(seeder, receipt).await;
 }
 
 fn load_local_manifest(store: &SharedStore, root_hash: &str) -> Option<Manifest> {

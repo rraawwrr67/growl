@@ -2,6 +2,7 @@
 //! have, and where an interrupted download should resume from.
 
 mod schema;
+pub mod econ;
 
 use std::path::{Path, PathBuf};
 
@@ -64,7 +65,7 @@ pub struct FileEntry {
 
 /// Persistent per-node state.
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 impl Store {

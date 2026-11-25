@@ -7,6 +7,7 @@
 use serde::{Deserialize, Serialize};
 
 use growl_core::Manifest;
+use growl_econ::Receipt;
 
 /// libp2p protocol name for manifest/chunk exchange.
 pub const PROTOCOL_NAME: &str = "/growl/exchange/1";
@@ -17,6 +18,8 @@ pub enum GrowlRequest {
     GetManifest { root_hash: String },
     /// Ask a peer for one chunk of a content ID.
     GetChunk { root_hash: String, index: u64 },
+    /// Deliver a signed receipt for a previously received chunk.
+    SubmitReceipt { receipt: Receipt },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,6 +27,8 @@ pub enum GrowlResponse {
     Manifest { manifest: Manifest },
     /// Hex-encoded chunk payload.
     Chunk { index: u64, data_hex: String },
+    /// Receipt accepted (or rejected — the seeder simply drops invalid ones).
+    Ack,
     /// The peer does not have this content (or this chunk).
     NotFound,
 }
