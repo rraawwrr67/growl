@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/growl-core",
+    "crates/growl-auth",
     "crates/growl-store",
     "crates/growl-p2p",
     "crates/growl-econ",
@@ -19,8 +20,9 @@ growl-store = { path = "crates/growl-store" }
 growl-p2p = { path = "crates/growl-p2p" }
 growl-econ = { path = "crates/growl-econ" }
 
-libp2p = { version = "0.56", features = ["tcp", "noise", "yamux", "mdns", "kad", "identify", "request-response", "json", "tokio", "macros"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+libp2p = { version = "0.56", features = ["tcp", "noise", "yamux", "mdns", "kad", "identify", "request-response", "json", "tokio", "macros", "autonat", "dcutr", "relay"] }
+libp2p-connection-limits = "0.6"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "signal"] }
 futures = "0.3"
 
 sha2 = "0.10"

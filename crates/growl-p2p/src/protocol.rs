@@ -31,4 +31,6 @@ pub enum GrowlResponse {
     Ack,
     /// The peer does not have this content (or this chunk).
     NotFound,
+    /// The sender exceeded the per-peer request budget and should back off.
+    RateLimited,
 }

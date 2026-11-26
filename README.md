@@ -44,6 +44,28 @@ growl verify ./movie.mkv <root_hash>
 Состояние узла по умолчанию в `./growl-data/` (меняется флагом `--data-dir`),
 поэтому несколько узлов на одной машине запускаются с разными каталогами.
 
+## Этап 5: Web3-авторизация
+
+- EVM: WalletConnect + Viem, вход по EIP-4361 (SIWE) и EIP-191 `personal_sign`.
+- TON: TON Connect + `ton_proof`; адрес, код кошелька и публичный ключ
+  независимо сверяются через `walletStateInit`. Поддерживаются стандартные
+  wallet v1–v4 и v5r1; контракты с ротацией ключа, включая WalletTg, пока
+  отклоняются до интеграции проверки актуального on-chain getter.
+- Rust-модуль `growl-auth` проверяет подписи, домен, chain ID, срок действия
+  и одноразовый nonce. Challenge погашается атомарно в SQLite.
+- Один профиль объединяет несколько подтверждённых EVM/TON-адресов. Для
+  каждой дополнительной привязки требуется новая подпись и активная сессия.
+- В `auth.db` хранятся профиль, кошельки, настройки и SHA-256-хеши сессионных
+  токенов. Исходный токен возвращается только локальному клиенту.
+- Вход не создаёт транзакцию, не требует комиссии и не запрашивает разрешение
+  на перевод средств.
+
+Перед запуском скопируйте `app/.env.example` в `app/.env` и укажите публичный
+WalletConnect Project ID, URL приложения и доступный из интернета URL
+`tonconnect-manifest.json`. Домен манифеста и `GROWL_AUTH_DOMAIN` должны
+совпадать. Для нестандартного origin задайте также `GROWL_AUTH_URI` при запуске
+Tauri. Тестовая валюта предыдущих этапов пока остаётся отдельной от Web3-входа.
+
 ## Этап 4: бонусы и рейтинг сидеров
 
 - Подтверждённая передача приносит 1 бонус за 1 МиБ и 1 очко репутации
@@ -112,7 +134,7 @@ growl balance
 - [x] Tauri-оболочка поверх `app/` (GUI: публикация, скачивание, прогресс, пиры)
 - [x] Kademlia DHT: provider-записи, bootstrap-ноды, работа без mDNS
 - [x] identify: обмен адресами для DHT
-- [ ] NAT traversal: DCUtR + Circuit Relay (нужен публичный relay-узел)
+- [x] NAT traversal: AutoNAT + DCUtR + Circuit Relay v2 (нужен публичный relay-узел)
 - [ ] QUIC-транспорт
 - [ ] Бинарный формат чанков вместо hex-in-JSON (убрать 2× overhead)
 
@@ -125,6 +147,47 @@ growl balance
 ```sh
 growl seed --bootstrap "/ip4/<ip>/tcp/4001/p2p/<PeerId>"
 ```
+
+## NAT traversal и отдельный Relay
+
+Запустите Circuit Relay v2 на публичном сервере с открытым TCP-портом. Relay
+имеет собственную identity и не открывает хранилище пользовательских файлов:
+
+```sh
+cargo build --release --bin growl-relay
+./target/release/growl-relay \
+  --port 4001 \
+  --external-address "/ip4/<public-ip>/tcp/4001"
+```
+
+Команда выведет `Relay Peer ID`. Передайте полный адрес обоим узлам через
+`--relay`; тот же узел можно использовать для DHT bootstrap:
+
+```sh
+RELAY="/ip4/<public-ip>/tcp/4001/p2p/<RelayPeerId>"
+
+growl --data-dir ./node-a seed \
+  --relay "$RELAY" --bootstrap "$RELAY"
+
+growl --data-dir ./node-b download <root_hash> \
+  --relay "$RELAY" --bootstrap "$RELAY" --output ./copy.bin
+```
+
+Каждый узел запрашивает reservation и публикует адрес с `/p2p-circuit`.
+AutoNAT определяет публичную достижимость, а DCUtR пытается перейти на прямое
+соединение. Если hole punching не удался, relayed-соединение сохраняется как
+резервный маршрут. Успешную reservation на localhost стоит проверять отдельно;
+для проверки самого hole punching нужны два узла за разными NAT и публичный relay.
+
+По умолчанию Relay ограничен 64 reservations, 16 одновременными circuits,
+2 circuits на Peer ID, 5 минутами и 16 МиБ на circuit. Лимиты можно изменить
+флагами `growl-relay --help`. В libp2p также включены per-peer/per-IP rate limits.
+Обычные узлы ограничивают число соединений и потоков, размеры сообщений, очередь
+запросов, тайм-ауты и частоту входящих запросов от одного Peer ID.
+
+На сервере запускайте процесс от отдельного непривилегированного пользователя,
+откройте firewall только для выбранного TCP-порта и не помещайте рядом пользовательские
+файлы или ключи кошельков.
 
 ## Десктоп-приложение
 

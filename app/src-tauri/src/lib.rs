@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use growl_auth::{AuthChallenge, AuthOutcome, AuthStore, Profile, TonAccount, TonProof};
 use growl_core::Manifest;
 use growl_p2p::{Node, NodeEvent};
 use growl_store::rewards::{LeaderboardEntry, SeederProfile};
@@ -17,6 +18,7 @@ use growl_store::{FileRole, Store};
 /// Shared application state.
 struct AppState {
     store: growl_p2p::node::SharedStore,
+    auth: Mutex<AuthStore>,
     node: tokio::sync::Mutex<Option<Node>>,
     data_dir: PathBuf,
 }
@@ -208,6 +210,71 @@ fn get_receipt_count(state: State<AppState>, root_hash: String) -> Result<usize,
     Ok(store.receipts_for(&root_hash).map_err(|e| e.to_string())?.len())
 }
 
+#[tauri::command]
+fn create_evm_challenge(
+    state: State<AppState>,
+    address: String,
+    chain_id: i64,
+) -> Result<AuthChallenge, String> {
+    let auth = state.auth.lock().map_err(|e| e.to_string())?;
+    auth.create_evm_challenge(&address, chain_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn create_ton_challenge(state: State<AppState>) -> Result<AuthChallenge, String> {
+    let auth = state.auth.lock().map_err(|e| e.to_string())?;
+    auth.create_ton_challenge().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn verify_evm(
+    state: State<AppState>,
+    challenge_id: String,
+    message: String,
+    signature: String,
+    token: Option<String>,
+) -> Result<AuthOutcome, String> {
+    let auth = state.auth.lock().map_err(|e| e.to_string())?;
+    auth.verify_evm(&challenge_id, &message, &signature, token.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn verify_ton(
+    state: State<AppState>,
+    challenge_id: String,
+    account: TonAccount,
+    proof: TonProof,
+    token: Option<String>,
+) -> Result<AuthOutcome, String> {
+    let auth = state.auth.lock().map_err(|e| e.to_string())?;
+    auth.verify_ton(&challenge_id, &account, &proof, token.as_deref())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn resume_session(state: State<AppState>, token: String) -> Result<Profile, String> {
+    let auth = state.auth.lock().map_err(|e| e.to_string())?;
+    auth.resume_session(&token).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn logout(state: State<AppState>, token: String) -> Result<(), String> {
+    let auth = state.auth.lock().map_err(|e| e.to_string())?;
+    auth.logout(&token).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_profile_settings(
+    state: State<AppState>,
+    token: String,
+    settings: serde_json::Value,
+) -> Result<Profile, String> {
+    let auth = state.auth.lock().map_err(|e| e.to_string())?;
+    auth.save_settings(&token, settings).map_err(|e| e.to_string())
+}
+
 pub fn run() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -227,12 +294,18 @@ pub fn run() {
 
             let store = Store::open(&data_dir.join("state.db")).expect("open store");
             let store: growl_p2p::node::SharedStore = Arc::new(Mutex::new(store));
+            let auth = AuthStore::open(&data_dir.join("auth.db")).expect("open auth store");
+            let auth = match (option_env!("GROWL_AUTH_DOMAIN"), option_env!("GROWL_AUTH_URI")) {
+                (Some(domain), Some(uri)) => auth.with_origin(domain, uri),
+                _ => auth,
+            };
 
             let node = tauri::async_runtime::block_on(Node::start(
                 store.clone(),
                 growl_p2p::NodeConfig {
                     port: 0,
                     bootstrap: vec![],
+                    relays: vec![],
                     mdns: true,
                     identity_path: Some(data_dir.join("identity.key")),
                 },
@@ -261,6 +334,7 @@ pub fn run() {
 
             app.manage(AppState {
                 store,
+                auth: Mutex::new(auth),
                 node: tokio::sync::Mutex::new(Some(node)),
                 data_dir,
             });
@@ -278,6 +352,13 @@ pub fn run() {
             get_seeder_profile,
             get_leaderboard,
             get_receipt_count,
+            create_evm_challenge,
+            create_ton_challenge,
+            verify_evm,
+            verify_ton,
+            resume_session,
+            logout,
+            save_profile_settings,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Growl");

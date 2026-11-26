@@ -6,24 +6,26 @@ import {
   Download,
   FileUp,
   Hexagon,
+  LoaderCircle,
   Share2,
   ShieldCheck,
   Sparkles,
   Wallet,
   X,
 } from "lucide-react";
+import type { AuthOutcome } from "./walletAuth";
 
 type WalletId = "ethereum" | "ton";
 
 const WALLET_OPTIONS: { id: WalletId; name: string; wallets: string }[] = [
-  { id: "ethereum", name: "Ethereum", wallets: "MetaMask, WalletConnect" },
-  { id: "ton", name: "TON", wallets: "Tonkeeper, MyTonWallet" },
+  { id: "ethereum", name: "Ethereum", wallets: "MetaMask, Trust Wallet · WalletConnect" },
+  { id: "ton", name: "TON", wallets: "Tonkeeper, MyTonWallet · TON Connect" },
 ];
 
 const TUTORIAL_STEPS = [
   {
     title: "Подключите кошелёк",
-    copy: "Выберите Ethereum или TON. Когда интеграция будет готова, подтвердите вход в своём кошельке — пароль не понадобится.",
+    copy: "Выберите Ethereum или TON и подпишите одноразовое сообщение. Пароль, транзакция и комиссия сети не нужны.",
     icon: Wallet,
   },
   {
@@ -139,9 +141,17 @@ function TutorialDialog({ onClose }: { onClose: () => void }) {
   );
 }
 
-export default function AuthView() {
+function readableError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  if (/reject|denied|cancel/i.test(message)) return "Запрос отклонён или отменён. Кошелёк не подключён.";
+  return message.replace(/^Error:\s*/i, "");
+}
+
+export default function AuthView({ onAuthenticated }: { onAuthenticated: (outcome: AuthOutcome) => void }) {
   const [selectedWallet, setSelectedWallet] = useState<WalletId | null>(null);
   const [tutorialOpen, setTutorialOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const tutorialTriggerRef = useRef<HTMLButtonElement>(null);
   const selectedName = WALLET_OPTIONS.find((wallet) => wallet.id === selectedWallet)?.name;
 
@@ -150,7 +160,22 @@ export default function AuthView() {
     return () => tutorialTriggerRef.current?.focus();
   }, [tutorialOpen]);
 
-  const closeTutorial = () => setTutorialOpen(false);
+  const connect = async () => {
+    if (!selectedWallet || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const { connectEvm, connectTon } = await import("./walletAuth");
+      const outcome = selectedWallet === "ethereum"
+        ? await connectEvm()
+        : await connectTon();
+      onAuthenticated(outcome);
+    } catch (connectError) {
+      setError(readableError(connectError));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   return (
     <main className="auth-page">
@@ -175,7 +200,11 @@ export default function AuthView() {
                   key={wallet.id}
                   className={selected ? "wallet-option selected" : "wallet-option"}
                   aria-pressed={selected}
-                  onClick={() => setSelectedWallet(wallet.id)}
+                  disabled={busy}
+                  onClick={() => {
+                    setSelectedWallet(wallet.id);
+                    setError(null);
+                  }}
                 >
                   <span className={`wallet-icon ${wallet.id}`}>
                     {wallet.id === "ethereum" ? <EthereumIcon /> : <TonIcon />}
@@ -190,11 +219,14 @@ export default function AuthView() {
             })}
           </div>
 
+          <button type="button" className="wallet-connect-button" disabled={!selectedWallet || busy} onClick={() => void connect()}>
+            {busy ? <LoaderCircle className="spin" size={18} /> : <Wallet size={18} />}
+            {busy ? "Ожидаем подпись…" : `Подключить ${selectedName ?? "кошелёк"}`}
+          </button>
           <p className="wallet-feedback" aria-live="polite">
-            {selectedName
-              ? `${selectedName} выбран. Подключение появится в следующем обновлении.`
-              : "Без логина, пароля и адреса почты."}
+            {error ?? "Вход — только подпись сообщения. Без транзакции, комиссии и разрешения на списание."}
           </p>
+          {error && <span className="sr-only" role="alert">{error}</span>}
 
           <div className="auth-bottom">
             <span className="auth-bottom-note">Впервые в Growl?</span>
@@ -221,7 +253,7 @@ export default function AuthView() {
           </div>
         </div>
       </section>
-      {tutorialOpen && <TutorialDialog onClose={closeTutorial} />}
+      {tutorialOpen && <TutorialDialog onClose={() => setTutorialOpen(false)} />}
     </main>
   );
 }

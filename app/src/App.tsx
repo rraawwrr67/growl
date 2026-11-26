@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import AuthView from "./AuthView";
+import type { AuthOutcome, Web3Profile, WalletNetwork } from "./walletAuth";
 
 interface FileInfo {
   rootHash: string;
@@ -692,12 +693,20 @@ function TransfersView({
 
 function ProfileView({
   profile,
+  walletProfile,
   balances,
+  linking,
   onFaucet,
+  onLinkWallet,
+  onLogout,
 }: {
   profile: SeederProfile | null;
+  walletProfile: Web3Profile;
   balances: [string, number][];
+  linking: WalletNetwork | null;
   onFaucet: () => void;
+  onLinkWallet: (network: WalletNetwork) => void;
+  onLogout: () => void;
 }) {
   return (
     <>
@@ -739,6 +748,27 @@ function ProfileView({
           </section>
         </>
       )}
+      <section className="wallet-section web3-profile-section">
+        <div className="section-heading">
+          <div><h2>Web3-идентичность</h2><p>Каждый адрес подтверждён отдельной подписью</p></div>
+          <button type="button" className="text-button" onClick={onLogout}>Выйти</button>
+        </div>
+        <ul className="linked-wallet-list">
+          {walletProfile.wallets.map((wallet) => (
+            <li key={`${wallet.network}:${wallet.address}`}>
+              <span className="linked-wallet-icon"><Wallet size={17} /></span>
+              <div><strong>{wallet.network === "evm" ? "EVM" : "TON"}</strong><span title={wallet.address}>{shortPeer(wallet.address, 14, 10)}</span></div>
+              <small>{wallet.network === "evm" ? `Chain ${wallet.chainId}` : wallet.chainId === -239 ? "Mainnet" : "Testnet"}</small>
+              <Check size={16} aria-label="Подтверждено" />
+            </li>
+          ))}
+        </ul>
+        <div className="linked-wallet-actions">
+          <button type="button" className="secondary-button" disabled={linking !== null} onClick={() => onLinkWallet("evm")}><Plus size={15} /> {linking === "evm" ? "Ожидаем подпись…" : "Добавить EVM"}</button>
+          <button type="button" className="secondary-button" disabled={linking !== null} onClick={() => onLinkWallet("ton")}><Plus size={15} /> {linking === "ton" ? "Ожидаем подпись…" : "Добавить TON"}</button>
+        </div>
+        <p className="wallet-security-note"><ShieldCheck size={15} /> Подключение не даёт Growl разрешения перемещать средства.</p>
+      </section>
       <section className="reward-rules">
         <div><Coins size={20} /><strong>1 бонус</strong><span>за 1 МиБ полезной передачи</span></div>
         <div><Medal size={20} /><strong>1 очко</strong><span>за 16 МиБ подтверждённых данных</span></div>
@@ -848,7 +878,17 @@ function RightRail({
   );
 }
 
-function GrowlApp() {
+function GrowlApp({
+  authToken,
+  walletProfile,
+  onWalletProfile,
+  onLogout,
+}: {
+  authToken: string;
+  walletProfile: Web3Profile;
+  onWalletProfile: (profile: Web3Profile) => void;
+  onLogout: () => void;
+}) {
   const backendRef = useRef<Backend | null>(null);
   const [files, setFiles] = useState<FileInfo[]>([]);
   const [peerList, setPeerList] = useState<string[]>([]);
@@ -860,6 +900,7 @@ function GrowlApp() {
   const [activeView, setActiveView] = useState<View>("home");
   const [filter, setFilter] = useState<FileFilter>("all");
   const [search, setSearch] = useState("");
+  const [linking, setLinking] = useState<WalletNetwork | null>(null);
 
   const refresh = useCallback(async () => {
     const backend = backendRef.current;
@@ -970,6 +1011,23 @@ function GrowlApp() {
     }
   };
 
+  const linkWallet = async (network: WalletNetwork) => {
+    if (linking) return;
+    setLinking(network);
+    try {
+      const { connectEvm, connectTon } = await import("./walletAuth");
+      const outcome = network === "evm"
+        ? await connectEvm(authToken)
+        : await connectTon(authToken);
+      onWalletProfile(outcome.profile);
+      setNotice("Кошелёк подтверждён подписью и привязан к профилю.");
+    } catch (error) {
+      setNotice(`Не удалось привязать кошелёк: ${String(error)}`);
+    } finally {
+      setLinking(null);
+    }
+  };
+
   const changeSearch = (value: string) => {
     setSearch(value);
     if (value) setActiveView("library");
@@ -991,7 +1049,7 @@ function GrowlApp() {
               <span className="network-status"><i />{peerList.length} пиров</span>
               <button type="button" className="profile-shortcut" onClick={() => setActiveView("profile")} aria-label="Открыть профиль">
                 <CircleUserRound size={20} />
-                <span>{shortPeer(profile?.peer ?? "Загрузка…", 6, 4)}</span>
+                <span>{shortPeer(walletProfile.wallets[0]?.address ?? profile?.peer ?? "Кошелёк", 6, 4)}</span>
               </button>
               <button type="button" className="primary-button" onClick={publish}><FileUp size={17} /><span>Добавить файл</span></button>
             </div>
@@ -1008,7 +1066,7 @@ function GrowlApp() {
             {activeView === "home" && <HomeView files={files} peers={peerList} profile={profile} onNavigate={setActiveView} onDownload={startDownload} onCopy={copyHash} />}
             {activeView === "library" && <LibraryView files={filteredFiles} filter={filter} onFilter={setFilter} downloadHash={downloadHash} onDownloadHash={setDownloadHash} onDownload={startDownload} onCopy={copyHash} />}
             {activeView === "transfers" && <TransfersView files={files} downloadHash={downloadHash} onDownloadHash={setDownloadHash} onDownload={startDownload} onCopy={copyHash} />}
-            {activeView === "profile" && <ProfileView profile={profile} balances={balances} onFaucet={mintFaucet} />}
+            {activeView === "profile" && <ProfileView profile={profile} walletProfile={walletProfile} balances={balances} linking={linking} onFaucet={mintFaucet} onLinkWallet={(network) => void linkWallet(network)} onLogout={onLogout} />}
             {activeView === "rating" && <RatingView leaderboard={leaderboard} profile={profile} />}
           </main>
           {activeView !== "home" && <RightRail peers={peerList} files={files} profile={profile} onProfile={() => setActiveView("profile")} />}
@@ -1021,6 +1079,66 @@ function GrowlApp() {
 
 export { GrowlApp };
 
+const AUTH_TOKEN_KEY = "growl.web3.session";
+
 export default function App() {
-  return <AuthView />;
+  const [token, setToken] = useState<string | null>(() => localStorage.getItem(AUTH_TOKEN_KEY));
+  const [walletProfile, setWalletProfile] = useState<Web3Profile | null>(null);
+  const [restoring, setRestoring] = useState(Boolean(token));
+
+  useEffect(() => {
+    if (!token || walletProfile) {
+      setRestoring(false);
+      return;
+    }
+    let active = true;
+    setRestoring(true);
+    void import("./walletAuth")
+      .then(({ resumeAuth }) => resumeAuth(token))
+      .then((profile) => {
+        if (active) setWalletProfile(profile);
+      })
+      .catch(() => {
+        localStorage.removeItem(AUTH_TOKEN_KEY);
+        if (active) setToken(null);
+      })
+      .finally(() => {
+        if (active) setRestoring(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [token, walletProfile]);
+
+  const authenticated = (outcome: AuthOutcome) => {
+    localStorage.setItem(AUTH_TOKEN_KEY, outcome.token);
+    setToken(outcome.token);
+    setWalletProfile(outcome.profile);
+  };
+
+  const logout = () => {
+    if (token) {
+      void import("./walletAuth")
+        .then(({ logoutAuth }) => logoutAuth(token))
+        .catch(() => undefined);
+    }
+    localStorage.removeItem(AUTH_TOKEN_KEY);
+    setWalletProfile(null);
+    setToken(null);
+  };
+
+  if (restoring) {
+    return <main className="auth-page session-loading"><Hexagon size={28} /><span>Проверяем локальную сессию…</span></main>;
+  }
+  if (!token || !walletProfile) {
+    return <AuthView onAuthenticated={authenticated} />;
+  }
+  return (
+    <GrowlApp
+      authToken={token}
+      walletProfile={walletProfile}
+      onWalletProfile={setWalletProfile}
+      onLogout={logout}
+    />
+  );
 }
