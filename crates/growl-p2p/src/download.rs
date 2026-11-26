@@ -9,6 +9,8 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use tracing::{debug, info, warn};
 
 use growl_core::{chunker::verify_chunk, hash_from_hex, Manifest};
+use growl_econ::{prioritize_candidates, ReputationPolicy};
+use growl_store::reputation::TransferFailure;
 use growl_store::FileRole;
 
 use crate::node::{Node, SharedStore};
@@ -90,7 +92,7 @@ pub async fn download_file(
             break;
         }
 
-        let peers = candidate_peers(node, store, root_hash).await;
+        let peers = candidate_peers(node, store, root_hash, rr_counter).await;
         if peers.is_empty() {
             info!("no peers, waiting...");
             if node.wait_for_peer(NO_PEER_TIMEOUT).await.is_none() {
@@ -115,7 +117,7 @@ pub async fn download_file(
             }
         }
 
-        while let Some((index, peer, result)) = inflight.next().await {
+        while let Some((index, peer, result, elapsed)) = inflight.next().await {
             match result {
                 Ok(data) => {
                     let expected = hash_from_hex(&manifest.chunk_hashes[index as usize])?;
@@ -123,6 +125,17 @@ pub async fn download_file(
                         Ok(()) => {
                             write_chunk(&part_path, &manifest, index, &data)?;
                             bytes_fetched += data.len() as u64;
+                            {
+                                let store = store.lock().unwrap();
+                                if let Err(e) = store.record_transfer_timing(
+                                    &peer.to_string(),
+                                    data.len() as u64,
+                                    elapsed.as_millis() as u64,
+                                    growl_econ::now_ms(),
+                                ) {
+                                    warn!("failed to record transfer timing: {e}");
+                                }
+                            }
                             issue_receipt(node, store, &manifest, index, peer, data.len() as u64)
                                 .await;
                             let (have, total) = {
@@ -137,12 +150,14 @@ pub async fn download_file(
                         }
                         Err(e) => {
                             warn!("chunk {index} failed verification: {e}");
+                            record_failure(store, peer, TransferFailure::Failed);
                             // Stays missing; will be retried (maybe from another peer).
                         }
                     }
                 }
-                Err(e) => {
+                Err((e, failure)) => {
                     warn!("chunk {index} request failed: {e}");
+                    record_failure(store, peer, failure);
                     // Stays missing; retried on the next pass.
                 }
             }
@@ -245,17 +260,31 @@ fn read_local_chunk(path: &Path, manifest: &Manifest, index: u64) -> Option<Vec<
     Some(buf)
 }
 
+type FetchOutcome = Result<Vec<u8>, (String, TransferFailure)>;
+
 /// One chunk request (kept as a fn so it fits FuturesUnordered nicely).
 async fn fetch_chunk(
     node: &Node,
     peer: libp2p::PeerId,
     root_hash: &str,
     index: u64,
-) -> (u64, libp2p::PeerId, Result<Vec<u8>, String>) {
-    match node.get_chunk(peer, root_hash, index).await {
-        Ok(Some(data)) => (index, peer, Ok(data)),
-        Ok(None) => (index, peer, Err("peer does not have the chunk".into())),
-        Err(e) => (index, peer, Err(e)),
+) -> (u64, libp2p::PeerId, FetchOutcome, Duration) {
+    let started = std::time::Instant::now();
+    let result = match node.get_chunk(peer, root_hash, index).await {
+        Ok(Some(data)) => Ok(data),
+        Ok(None) => Err((
+            "peer does not have the chunk".into(),
+            TransferFailure::Failed,
+        )),
+        Err(e) => Err((e, TransferFailure::Interrupted)),
+    };
+    (index, peer, result, started.elapsed())
+}
+
+fn record_failure(store: &SharedStore, peer: libp2p::PeerId, failure: TransferFailure) {
+    let store = store.lock().unwrap();
+    if let Err(e) = store.record_transfer_failure(&peer.to_string(), failure, growl_econ::now_ms()) {
+        warn!("failed to record transfer failure: {e}");
     }
 }
 
@@ -311,7 +340,7 @@ async fn fetch_manifest(
     info!("fetching manifest for {root_hash}");
     let deadline = tokio::time::Instant::now() + NO_PEER_TIMEOUT;
     loop {
-        let peers = candidate_peers(node, store, root_hash).await;
+        let peers = candidate_peers(node, store, root_hash, 0).await;
         for peer in &peers {
             match node.get_manifest(*peer, root_hash).await {
                 Ok(Some(m)) => {
@@ -332,12 +361,14 @@ async fn fetch_manifest(
     }
 }
 
-/// Peers worth asking for content: DHT providers first, then connected peers.
-/// Locally observed reputation gives priority without excluding new seeders.
+/// Peers worth asking for content: DHT providers plus connected peers.
+/// Reliable and active seeders lead, while every fourth slot explores a
+/// newcomer. The cursor rotates newcomers between candidate snapshots.
 async fn candidate_peers(
     node: &Node,
     store: &SharedStore,
     root_hash: &str,
+    exploration_cursor: usize,
 ) -> Vec<libp2p::PeerId> {
     let mut peers = node.find_providers(root_hash, Duration::from_secs(10)).await;
     for p in node.connected_peers().await {
@@ -346,14 +377,26 @@ async fn candidate_peers(
         }
     }
 
-    let reputations = {
+    let metrics = {
         let store = store.lock().unwrap();
-        store.reputations().unwrap_or_default()
+        store
+            .reputation_metrics(growl_econ::now_ms())
+            .unwrap_or_default()
     };
-    peers.sort_by_key(|peer| {
-        std::cmp::Reverse(reputations.get(&peer.to_string()).copied().unwrap_or(0))
-    });
-    peers
+    let by_string = peers
+        .into_iter()
+        .map(|peer| (peer.to_string(), peer))
+        .collect::<std::collections::HashMap<_, _>>();
+    let candidates = by_string.keys().cloned().collect::<Vec<_>>();
+    prioritize_candidates(
+        &candidates,
+        &metrics,
+        ReputationPolicy::default(),
+        exploration_cursor,
+    )
+    .into_iter()
+    .filter_map(|peer| by_string.get(&peer).copied())
+    .collect()
 }
 
 fn part_path_for(output: &Path) -> PathBuf {

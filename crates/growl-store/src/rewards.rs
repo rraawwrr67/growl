@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 
 use growl_econ::{
-    calculate_reward, now_ms, receipt_day, BonusPolicy, DailyRewardState, Reward,
+    calculate_reward, now_ms, receipt_day, score_reputation, BonusPolicy, DailyRewardState,
+    ReputationMetrics, ReputationPolicy, Reward,
 };
 use growl_econ::{Receipt, MILLISECONDS_PER_DAY};
 use rusqlite::{params, OptionalExtension};
@@ -25,12 +26,23 @@ pub struct RewardOutcome {
 pub struct SeederProfile {
     pub peer: String,
     pub bonus_balance: u64,
+    /// Stage-4 reward points, retained for bonus accounting and history.
     pub reputation: u64,
     pub confirmed_bytes: u64,
     pub rank: Option<u64>,
     pub today_bytes: u64,
     pub today_bonus: u64,
     pub today_reputation: u64,
+    /// Stage-5 multi-factor rating and its public supporting metrics.
+    pub rating: u32,
+    pub success_rate: u32,
+    pub availability: u32,
+    pub speed_bps: u64,
+    pub completed_seeds: u64,
+    pub failed_transfers: u64,
+    pub interrupted_transfers: u64,
+    pub unique_downloaders: u64,
+    pub is_newcomer: bool,
 }
 
 /// One row of the local seeder leaderboard.
@@ -42,6 +54,12 @@ pub struct LeaderboardEntry {
     pub bonus_balance: u64,
     pub reputation: u64,
     pub confirmed_bytes: u64,
+    pub rating: u32,
+    pub success_rate: u32,
+    pub availability: u32,
+    pub speed_bps: u64,
+    pub completed_seeds: u64,
+    pub is_newcomer: bool,
 }
 
 impl Store {
@@ -205,6 +223,13 @@ impl Store {
                 receipt.timestamp_ms as i64,
             ],
         )?;
+        super::reputation::record_verified_transfer(
+            &tx,
+            &receipt.seeder_peer,
+            &receipt.downloader_peer,
+            &receipt.root_hash,
+            receipt.timestamp_ms,
+        )?;
         tx.commit()?;
 
         Ok(RewardOutcome {
@@ -221,6 +246,7 @@ impl Store {
 
     /// Profile with an explicit day, useful for tests and audit tools.
     pub fn seeder_profile_at(&self, peer: &str, day: u64) -> Result<SeederProfile, StoreError> {
+        let now = now_ms();
         let stats = self
             .conn
             .query_row(
@@ -237,17 +263,13 @@ impl Store {
             )
             .optional()?;
         let (bonus_balance, reputation, confirmed_bytes) = stats.unwrap_or_default();
+        let metrics: ReputationMetrics = self.reputation_metrics_at(peer, now)?;
+        let score = score_reputation(&metrics, ReputationPolicy::default());
         let rank = if stats.is_some() {
-            Some(
-                self.conn.query_row(
-                    "SELECT COUNT(*) + 1 FROM seeder_stats
-                     WHERE reputation > ?2
-                        OR (reputation = ?2 AND confirmed_bytes > ?3)
-                        OR (reputation = ?2 AND confirmed_bytes = ?3 AND peer < ?1)",
-                    params![peer, reputation as i64, confirmed_bytes as i64],
-                    |row| Ok(row.get::<_, i64>(0)? as u64),
-                )?,
-            )
+            self.leaderboard_at(now, u32::MAX)?
+                .iter()
+                .position(|entry| entry.peer == peer)
+                .map(|index| index as u64 + 1)
         } else {
             None
         };
@@ -277,21 +299,36 @@ impl Store {
             today_bytes: today.0,
             today_bonus: today.1,
             today_reputation: today.2,
+            rating: score.rating,
+            success_rate: score.success_rate,
+            availability: score.availability,
+            speed_bps: score.speed_bps,
+            completed_seeds: metrics.completed_seeds,
+            failed_transfers: metrics.failed_transfers,
+            interrupted_transfers: metrics.interrupted_transfers,
+            unique_downloaders: metrics.unique_downloaders,
+            is_newcomer: score.is_newcomer,
         })
     }
 
-    /// Local leaderboard: reputation first, useful bytes as tie-breaker.
+    /// Local leaderboard ordered by the stage-5 multi-factor rating.
     pub fn leaderboard(&self, limit: u32) -> Result<Vec<LeaderboardEntry>, StoreError> {
+        self.leaderboard_at(now_ms(), limit)
+    }
+
+    fn leaderboard_at(
+        &self,
+        now: u64,
+        limit: u32,
+    ) -> Result<Vec<LeaderboardEntry>, StoreError> {
         if limit == 0 {
             return Ok(vec![]);
         }
+        let metrics = self.reputation_metrics(now)?;
         let mut stmt = self.conn.prepare(
-            "SELECT peer, bonus_balance, reputation, confirmed_bytes
-             FROM seeder_stats
-             ORDER BY reputation DESC, confirmed_bytes DESC, peer ASC
-             LIMIT ?1",
+            "SELECT peer, bonus_balance, reputation, confirmed_bytes FROM seeder_stats",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
+        let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)? as u64,
@@ -299,19 +336,39 @@ impl Store {
                 row.get::<_, i64>(3)? as u64,
             ))
         })?;
-        Ok(rows
-            .enumerate()
-            .map(|(index, row)| {
+        let mut board = rows
+            .map(|row| {
                 let (peer, bonus_balance, reputation, confirmed_bytes) = row?;
+                let peer_metrics = metrics.get(&peer).copied().unwrap_or_default();
+                let score = score_reputation(&peer_metrics, ReputationPolicy::default());
                 Ok(LeaderboardEntry {
-                    rank: index as u64 + 1,
+                    rank: 0,
                     peer,
                     bonus_balance,
                     reputation,
                     confirmed_bytes,
+                    rating: score.rating,
+                    success_rate: score.success_rate,
+                    availability: score.availability,
+                    speed_bps: score.speed_bps,
+                    completed_seeds: peer_metrics.completed_seeds,
+                    is_newcomer: score.is_newcomer,
                 })
             })
-            .collect::<Result<Vec<_>, StoreError>>()?)
+            .collect::<Result<Vec<_>, StoreError>>()?;
+        board.sort_by(|a, b| {
+            b.rating
+                .cmp(&a.rating)
+                .then_with(|| b.success_rate.cmp(&a.success_rate))
+                .then_with(|| b.availability.cmp(&a.availability))
+                .then_with(|| b.confirmed_bytes.cmp(&a.confirmed_bytes))
+                .then_with(|| a.peer.cmp(&b.peer))
+        });
+        board.truncate(limit as usize);
+        for (index, entry) in board.iter_mut().enumerate() {
+            entry.rank = index as u64 + 1;
+        }
+        Ok(board)
     }
 
     /// Reputation snapshot used to prioritize candidate seeders without
@@ -506,5 +563,94 @@ mod tests {
         let reputations = store.reputations().unwrap();
         assert_eq!(reputations[&peer(&high)], 2);
         assert_eq!(reputations[&peer(&low)], 1);
+    }
+
+    #[test]
+    fn verified_receipts_count_success_and_completion_once() {
+        let store = Store::open_in_memory().unwrap();
+        let seeder = Keypair::generate_ed25519();
+        let first_downloader = Keypair::generate_ed25519();
+        let second_downloader = Keypair::generate_ed25519();
+        let seeder_peer = peer(&seeder);
+        let manifest = growl_core::Manifest {
+            version: 1,
+            name: "one-chunk.bin".into(),
+            size: MIB,
+            chunk_size: MIB as u32,
+            chunk_hashes: vec!["cd".repeat(32)],
+            root_hash: "ab".repeat(32),
+            algo: "fixed".into(),
+            product: None,
+            content_version: None,
+            chunk_lengths: vec![],
+        };
+        store
+            .upsert_file(
+                &manifest,
+                crate::FileRole::Seeding,
+                std::path::Path::new("/tmp/one-chunk.bin"),
+            )
+            .unwrap();
+
+        let first = receipt(&seeder, &first_downloader, 0, MIB, DAY);
+        store
+            .record_receipt_with_reward(&first, ReceiptDirection::Issued)
+            .unwrap();
+        store
+            .record_receipt_with_reward(&first, ReceiptDirection::Issued)
+            .unwrap();
+        let second = receipt(&seeder, &second_downloader, 0, MIB, DAY + 1);
+        store
+            .record_receipt_with_reward(&second, ReceiptDirection::Received)
+            .unwrap();
+
+        let profile = store.seeder_profile_at(&seeder_peer, receipt_day(DAY)).unwrap();
+        assert_eq!(profile.success_rate, 100);
+        assert_eq!(profile.completed_seeds, 2);
+        assert_eq!(profile.unique_downloaders, 2);
+        assert!(profile.is_newcomer);
+        let metrics = store.reputation_metrics_at(&seeder_peer, DAY + 2).unwrap();
+        assert_eq!(metrics.successful_transfers, 2);
+        assert_eq!(metrics.completed_seeds, 2);
+    }
+
+    #[test]
+    fn leaderboard_prefers_reliable_peer_over_larger_raw_reputation() {
+        let store = Store::open_in_memory().unwrap();
+        let reliable = Keypair::generate_ed25519();
+        let bulky = Keypair::generate_ed25519();
+        let downloader = Keypair::generate_ed25519();
+
+        let reliable_receipt = receipt(&reliable, &downloader, 0, 16 * MIB, DAY);
+        let bulky_receipt = receipt(&bulky, &downloader, 0, 32 * MIB, DAY);
+        store
+            .record_receipt_with_reward(&reliable_receipt, ReceiptDirection::Issued)
+            .unwrap();
+        store
+            .record_receipt_with_reward(&bulky_receipt, ReceiptDirection::Issued)
+            .unwrap();
+        store
+            .record_transfer_timing(&peer(&reliable), 16 * MIB, 1_000, DAY + 1)
+            .unwrap();
+        store.observe_peer(&peer(&reliable), true, DAY).unwrap();
+        store.observe_peer(&peer(&bulky), true, DAY).unwrap();
+        store
+            .observe_peer(&peer(&bulky), false, DAY + 1)
+            .unwrap();
+        store
+            .record_transfer_failure(
+                &peer(&bulky),
+                crate::reputation::TransferFailure::Failed,
+                DAY + 2,
+            )
+            .unwrap();
+
+        let board = store.leaderboard_at(DAY + 1_000, 10).unwrap();
+        assert_eq!(board[0].peer, peer(&reliable));
+        assert_eq!(board[0].reputation, 1);
+        assert_eq!(board[1].reputation, 2);
+        assert!(board[0].rating > board[1].rating);
+        assert_eq!(board[0].success_rate, 100);
+        assert_eq!(board[1].success_rate, 50);
     }
 }
