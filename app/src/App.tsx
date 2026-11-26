@@ -3,6 +3,7 @@ import {
   ArrowDownUp,
   BookOpen,
   Check,
+  ChevronDown,
   ChevronRight,
   CircleUserRound,
   Coins,
@@ -10,6 +11,7 @@ import {
   Download,
   FileBox,
   FileUp,
+  Heart,
   Hexagon,
   House,
   Link2,
@@ -27,6 +29,7 @@ import {
   X,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
+import AuthView from "./AuthView";
 
 interface FileInfo {
   rootHash: string;
@@ -139,43 +142,35 @@ async function tauriBackend(): Promise<Backend> {
 const MOCK_FILES: FileInfo[] = [
   {
     rootHash: "69966cd6366f1c6e4bb40fe27959ff62a02e93f77b7877bd6f7ad1486ff8d1c1",
-    name: "Growl_Release_1.4.zip",
-    size: 1_469_849_600,
+    name: "PEAK",
+    size: 4_139_768_832,
     role: "seeding",
     chunksHave: 5600,
     chunksTotal: 5600,
   },
   {
     rootHash: "a45190f3ee68401fbff2119af05a64bc2d555f4e29f85f9c6a7d65bc2d02ad81",
-    name: "Design_Assets.pack",
-    size: 780_140_544,
-    role: "downloading",
-    chunksHave: 1830,
+    name: "Cult of the Lamb",
+    size: 4_503_599_104,
+    role: "seeding",
+    chunksHave: 3052,
     chunksTotal: 3052,
   },
   {
     rootHash: "b16c02e11ab49e766a581065a53d11b62b8ea30d6a113768f57e55f6f9ef59b302",
-    name: "Game_Update_2.8.bin",
-    size: 3_006_177_280,
-    role: "seeding",
-    chunksHave: 11440,
+    name: "Hollow Knight",
+    size: 9_007_199_232,
+    role: "downloading",
+    chunksHave: 6864,
     chunksTotal: 11440,
   },
   {
     rootHash: "c8622e2c7e9f043b9c2e1dbaa4f0f63e2cb7890a74123f3cf057aa7f34a18890",
-    name: "World_Data.pak",
-    size: 19_534_110_720,
+    name: "Star Birds",
+    size: 2_147_483_648,
     role: "seeding",
-    chunksHave: 74496,
-    chunksTotal: 74496,
-  },
-  {
-    rootHash: "d20a0a55f3a13c071620bc2e71f44ea4f99847ee6d685c3ce88410854b702aa3",
-    name: "Editor_Plugins.zip",
-    size: 402_653_184,
-    role: "downloading",
-    chunksHave: 62,
-    chunksTotal: 100,
+    chunksHave: 8192,
+    chunksTotal: 8192,
   },
 ];
 
@@ -489,6 +484,13 @@ function EmptyState({ title, copy }: { title: string; copy: string }) {
   );
 }
 
+const HOME_ARTWORK: Record<string, string> = {
+  peak: "/images/peak-cover.jpg",
+  "cult of the lamb": "/images/cult-cover.jpg",
+  "hollow knight": "/images/hollow-cover.jpg",
+  "star birds": "/images/star-birds-cover.jpg",
+};
+
 function HomeView({
   files,
   peers,
@@ -504,118 +506,90 @@ function HomeView({
   onDownload: (rootHash: string) => void;
   onCopy: (rootHash: string) => void;
 }) {
+  const [favorite, setFavorite] = useState(false);
   const featured = files.find((file) => file.role === "seeding") ?? files[0];
-  const recent = files.filter((file) => file.rootHash !== featured?.rootHash).slice(0, 4);
-  const activeCount = files.filter((file) => file.role === "downloading").length;
+  const recent = files.slice(0, 4);
   const featuredName = featured?.name.replace(/\.[^.]+$/, "").replaceAll("_", " ") ?? "Growl";
+  const description = featuredName === "PEAK"
+    ? "PEAK is a co-op climbing game where the slightest mistake can cost your life. Alone or with a group, your only hope of rescue is to scale the mountain at its center. Do you have what it takes to reach the PEAK?"
+    : "Откройте проверенную раздачу, продолжите загрузку или поделитесь контентом с другими участниками сети.";
+
+  if (!featured) {
+    return <div className="home-empty"><EmptyState title="Добавьте первое обновление" copy="Опубликуйте файл, чтобы начать раздачу и получать бонусы." /></div>;
+  }
 
   return (
-    <>
-      <div className="page-heading home-heading">
-        <div>
-          <h1>Главная</h1>
-          <p>Обновления, раздачи и награды вашего узла</p>
-        </div>
-        <span className="network-status home-online"><i />{peers.length} узлов в сети</span>
-      </div>
+    <section className="home-stage" aria-labelledby="featured-title">
+      <img className="home-stage-background" src="/images/peak-hero.jpg" alt="" />
+      <div className="home-stage-shade" aria-hidden="true" />
 
-      {featured ? (
-        <section className="home-hero" aria-labelledby="featured-title">
-          <div className="home-hero-copy">
-            <span className="home-eyebrow"><Share2 size={14} /> Доступно в сети</span>
-            <h2 id="featured-title">{featuredName}</h2>
-            <p>Раздавайте проверенные обновления другим участникам и получайте бонусы за полезную передачу.</p>
-            <div className="home-hero-meta">
-              <span>{formatSize(featured.size)}</span>
-              <span>{featured.chunksTotal.toLocaleString("ru-RU")} частей</span>
-              <span>SHA-256</span>
-            </div>
-            <div className="home-hero-actions">
-              <button
-                type="button"
-                className="primary-button"
-                onClick={() => featured.role === "downloading" ? onDownload(featured.rootHash) : onCopy(featured.rootHash)}
-              >
-                {featured.role === "downloading" ? <Play size={17} /> : <Copy size={17} />}
-                {featured.role === "downloading" ? "Продолжить" : "Копировать root hash"}
-              </button>
-              <button type="button" className="home-text-button" onClick={() => onNavigate("library")}>
-                Подробнее <ChevronRight size={16} />
-              </button>
-            </div>
+      <header className="home-topline">
+        <span className="home-network"><Share2 size={16} /><span>{peers.length} узлов в сети</span><i /></span>
+        <button type="button" className="home-profile" onClick={() => onNavigate("profile")}>
+          <span><strong>Ваш узел</strong><small>{profile?.bonusBalance.toLocaleString("ru-RU") ?? 0} бонусов</small></span>
+          <span className="home-profile-avatar"><CircleUserRound size={21} /></span>
+        </button>
+      </header>
+
+      <div className="home-stage-body">
+        <div className="home-spotlight">
+          <h1 id="featured-title">{featuredName}</h1>
+          <p>{description}</p>
+          <div className="home-spotlight-actions">
+            <button
+              type="button"
+              className="home-play-button"
+              onClick={() => featured.role === "downloading" ? onDownload(featured.rootHash) : onNavigate("library")}
+            >
+              <Play size={16} fill="currentColor" />
+              {featured.role === "downloading" ? "Продолжить" : "Играть"}
+            </button>
+            <button
+              type="button"
+              className={favorite ? "home-favorite active" : "home-favorite"}
+              aria-pressed={favorite}
+              onClick={() => setFavorite((value) => !value)}
+            >
+              <Heart size={16} fill={favorite ? "currentColor" : "none"} />
+              {favorite ? "В избранном" : "В избранное"}
+            </button>
           </div>
-          <div className="home-hero-art" aria-hidden="true">
-            <span className="hero-orbit hero-orbit-one" />
-            <span className="hero-orbit hero-orbit-two" />
-            <span className="hero-node hero-node-one"><Check size={17} /></span>
-            <span className="hero-node hero-node-two"><Share2 size={17} /></span>
-            <span className="hero-node hero-node-three"><Download size={17} /></span>
-            <span className="hero-core"><Hexagon size={82} strokeWidth={1} /><Share2 size={32} /></span>
-            <strong>GROWL</strong>
-            <small>VERIFIED UPDATE</small>
-          </div>
-        </section>
-      ) : (
-        <EmptyState title="Добавьте первое обновление" copy="Опубликуйте файл, чтобы начать раздачу и получать бонусы." />
-      )}
-
-      <section className="home-stats" aria-label="Сводка узла">
-        <button type="button" onClick={() => onNavigate("profile")}>
-          <span className="home-stat-icon"><Coins size={20} /></span>
-          <span><small>Бонусный баланс</small><strong>{profile?.bonusBalance.toLocaleString("ru-RU") ?? 0}</strong></span>
-          <span className="home-stat-trend">+{profile?.todayBonus ?? 0} сегодня</span>
-        </button>
-        <button type="button" onClick={() => onNavigate("rating")}>
-          <span className="home-stat-icon"><Medal size={20} /></span>
-          <span><small>Рейтинг сидера</small><strong>{profile?.rating ?? 0}</strong></span>
-          <span className="home-stat-trend">#{profile?.rank ?? "—"} в рейтинге</span>
-        </button>
-        <button type="button" onClick={() => onNavigate("transfers")}>
-          <span className="home-stat-icon"><ArrowDownUp size={20} /></span>
-          <span><small>Активные передачи</small><strong>{activeCount}</strong></span>
-          <span className="home-stat-trend">{peers.length} источников</span>
-        </button>
-      </section>
-
-      <section className="home-recent" aria-labelledby="recent-title">
-        <div className="section-heading">
-          <div><h2 id="recent-title">Недавние обновления</h2><p>Файлы и раздачи вашей библиотеки</p></div>
-          <button type="button" className="home-text-button" onClick={() => onNavigate("library")}>Все файлы <ChevronRight size={16} /></button>
         </div>
-        {recent.length > 0 ? (
-          <div className="home-file-grid">
+
+        <aside className="home-discover" aria-label="Из вашей библиотеки">
+          <div className="home-discovery-list">
             {recent.map((file) => {
+              const artwork = HOME_ARTWORK[file.name.toLowerCase()];
               const progress = progressOf(file);
               return (
-                <article className="home-file-card" key={file.rootHash}>
-                  <div className="home-file-top">
-                    <span className="file-icon"><FileBox size={23} strokeWidth={1.6} /></span>
-                    <StatusBadge role={file.role} />
-                  </div>
-                  <h3 title={file.name}>{file.name}</h3>
-                  <p>{formatSize(file.size)} · {file.chunksTotal.toLocaleString("ru-RU")} частей</p>
-                  <div className="file-progress" aria-label={`Готово ${progress}%`}><span style={{ transform: `scaleX(${progress / 100})` }} /></div>
-                  <div className="home-file-foot">
-                    <span>{file.role === "downloading" ? `${progress}% загружено` : "Готово к раздаче"}</span>
-                    <button
-                      type="button"
-                      className="icon-action"
-                      onClick={() => file.role === "downloading" ? onDownload(file.rootHash) : onCopy(file.rootHash)}
-                      aria-label={file.role === "downloading" ? `Продолжить ${file.name}` : `Копировать root hash ${file.name}`}
-                      title={file.role === "downloading" ? "Продолжить" : "Копировать root hash"}
-                    >
-                      {file.role === "downloading" ? <Play size={17} /> : <Copy size={16} />}
-                    </button>
-                  </div>
-                </article>
+                <button
+                  type="button"
+                  className="home-discovery-card"
+                  key={file.rootHash}
+                  onClick={() => file.role === "downloading" ? onDownload(file.rootHash) : onCopy(file.rootHash)}
+                  title={file.role === "downloading" ? `Продолжить загрузку ${file.name}` : `Копировать root hash ${file.name}`}
+                >
+                  {artwork ? <img src={artwork} alt="" /> : <span className="home-discovery-fallback"><FileBox size={26} /></span>}
+                  <span className="home-discovery-copy">
+                    <small>{file.role === "downloading" ? `${progress}% загружено` : "Готово к раздаче"}</small>
+                    <strong>{file.name}</strong>
+                    <span>{formatSize(file.size)}</span>
+                  </span>
+                  <FileBox className="home-discovery-platform" size={14} aria-hidden="true" />
+                </button>
               );
             })}
           </div>
-        ) : (
-          <EmptyState title="Пока нет других файлов" copy="Новые публикации и скачивания появятся здесь." />
-        )}
-      </section>
-    </>
+          <button type="button" className="home-discover-more" onClick={() => onNavigate("library")}>
+            Смотреть все <ChevronRight size={15} />
+          </button>
+        </aside>
+      </div>
+
+      <button type="button" className="home-scroll" onClick={() => onNavigate("library")} aria-label="Открыть библиотеку">
+        <ChevronDown size={18} />
+      </button>
+    </section>
   );
 }
 
@@ -874,7 +848,7 @@ function RightRail({
   );
 }
 
-export default function App() {
+function GrowlApp() {
   const backendRef = useRef<Backend | null>(null);
   const [files, setFiles] = useState<FileInfo[]>([]);
   const [peerList, setPeerList] = useState<string[]>([]);
@@ -1005,23 +979,25 @@ export default function App() {
     <div className="app-shell">
       <Sidebar activeView={activeView} onChange={setActiveView} profile={profile} />
       <div className="workspace">
-        <header className="topbar">
-          <label className="search-box">
-            <Search size={18} aria-hidden="true" />
-            <span className="sr-only">Поиск по библиотеке</span>
-            <input value={search} onChange={(event) => changeSearch(event.target.value)} placeholder="Поиск файлов и root hash…" />
-            {search && <button type="button" onClick={() => setSearch("")} aria-label="Очистить поиск"><X size={16} /></button>}
-          </label>
-          <div className="topbar-actions">
-            <span className="network-status"><i />{peerList.length} пиров</span>
-            <button type="button" className="profile-shortcut" onClick={() => setActiveView("profile")} aria-label="Открыть профиль">
-              <CircleUserRound size={20} />
-              <span>{shortPeer(profile?.peer ?? "Загрузка…", 6, 4)}</span>
-            </button>
-            <button type="button" className="primary-button" onClick={publish}><FileUp size={17} /><span>Добавить файл</span></button>
-          </div>
-        </header>
-        <div className="workspace-body">
+        {activeView !== "home" && (
+          <header className="topbar">
+            <label className="search-box">
+              <Search size={18} aria-hidden="true" />
+              <span className="sr-only">Поиск по библиотеке</span>
+              <input value={search} onChange={(event) => changeSearch(event.target.value)} placeholder="Поиск файлов и root hash…" />
+              {search && <button type="button" onClick={() => setSearch("")} aria-label="Очистить поиск"><X size={16} /></button>}
+            </label>
+            <div className="topbar-actions">
+              <span className="network-status"><i />{peerList.length} пиров</span>
+              <button type="button" className="profile-shortcut" onClick={() => setActiveView("profile")} aria-label="Открыть профиль">
+                <CircleUserRound size={20} />
+                <span>{shortPeer(profile?.peer ?? "Загрузка…", 6, 4)}</span>
+              </button>
+              <button type="button" className="primary-button" onClick={publish}><FileUp size={17} /><span>Добавить файл</span></button>
+            </div>
+          </header>
+        )}
+        <div className={activeView === "home" ? "workspace-body home-mode" : "workspace-body"}>
           <main className="content">
             {notice && (
               <div className="notice" role="status">
@@ -1035,10 +1011,16 @@ export default function App() {
             {activeView === "profile" && <ProfileView profile={profile} balances={balances} onFaucet={mintFaucet} />}
             {activeView === "rating" && <RatingView leaderboard={leaderboard} profile={profile} />}
           </main>
-          <RightRail peers={peerList} files={files} profile={profile} onProfile={() => setActiveView("profile")} />
+          {activeView !== "home" && <RightRail peers={peerList} files={files} profile={profile} onProfile={() => setActiveView("profile")} />}
         </div>
       </div>
       <Navigation activeView={activeView} onChange={setActiveView} mobile />
     </div>
   );
+}
+
+export { GrowlApp };
+
+export default function App() {
+  return <AuthView />;
 }
