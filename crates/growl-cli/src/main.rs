@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use growl_core::Manifest;
-use growl_p2p::{Node, NodeEvent};
+use growl_p2p::{IpfsClient, MetadataDraft, Node, NodeEvent, PublishedProduct};
 use growl_store::{FileRole, Store};
 
 #[derive(Parser)]
@@ -47,6 +47,18 @@ enum Command {
         /// delta updates. Implied when --product is given.
         #[arg(long)]
         cdc: bool,
+        /// Public title used in IPFS metadata (defaults to the file name).
+        #[arg(long)]
+        title: Option<String>,
+        /// Public description stored in IPFS metadata.
+        #[arg(long, default_value = "")]
+        description: String,
+        /// Searchable metadata tag; repeatable.
+        #[arg(long = "tag")]
+        tags: Vec<String>,
+        /// Kubo RPC endpoint. Requires --product and --version; repeatable.
+        #[arg(long)]
+        ipfs_api: Vec<String>,
     },
     /// List all files this node knows about.
     List,
@@ -116,7 +128,31 @@ enum Command {
         /// Circuit Relay v2 address including /p2p/<PeerId>; repeatable.
         #[arg(long)]
         relay: Vec<String>,
+        /// Independent indexer address including /p2p/<PeerId>; repeatable.
+        #[arg(long)]
+        indexer: Vec<String>,
         /// Disable mDNS local discovery (pure DHT mode).
+        #[arg(long)]
+        no_mdns: bool,
+    },
+    /// Search independent indexes and verify every result through IPFS.
+    Search {
+        /// Product, title, description, tag, author or root hash substring.
+        query: String,
+        /// Independent indexer address including /p2p/<PeerId>; repeatable.
+        #[arg(long, required = true)]
+        indexer: Vec<String>,
+        /// Kubo RPC endpoint used to verify results; repeatable.
+        #[arg(long, required = true)]
+        ipfs_api: Vec<String>,
+        #[arg(long, default_value = "20")]
+        limit: u32,
+        #[arg(long, default_value = "0")]
+        port: u16,
+        #[arg(long)]
+        bootstrap: Vec<String>,
+        #[arg(long)]
+        relay: Vec<String>,
         #[arg(long)]
         no_mdns: bool,
     },
@@ -147,6 +183,30 @@ fn open_store(data_dir: &std::path::Path) -> Result<Store> {
     Ok(Store::open(&db)?)
 }
 
+fn save_publication(data_dir: &std::path::Path, publication: &PublishedProduct) -> Result<PathBuf> {
+    publication.validate_shape()?;
+    let directory = data_dir.join("publications");
+    std::fs::create_dir_all(&directory)?;
+    let path = directory.join(format!("{}.json", publication.metadata.root_hash));
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, serde_json::to_vec_pretty(publication)?)?;
+    std::fs::rename(&temporary, &path)?;
+    Ok(path)
+}
+
+fn load_publication(data_dir: &std::path::Path, root_hash: &str) -> Result<Option<PublishedProduct>> {
+    let path = data_dir.join("publications").join(format!("{root_hash}.json"));
+    if !path.exists() {
+        return Ok(None);
+    }
+    let publication: PublishedProduct = serde_json::from_slice(&std::fs::read(path)?)?;
+    publication.validate_shape()?;
+    if publication.metadata.root_hash != root_hash {
+        anyhow::bail!("publication file root hash mismatch");
+    }
+    Ok(Some(publication))
+}
+
 /// Shorten a peer id for display: keep head and tail.
 fn short_peer(peer: &str) -> String {
     if peer.len() <= 16 {
@@ -170,7 +230,16 @@ async fn main() -> Result<()> {
     let manifests_dir = cli.data_dir.join("manifests");
 
     match cli.command {
-        Command::Publish { file, product, version, cdc } => {
+        Command::Publish {
+            file,
+            product,
+            version,
+            cdc,
+            title,
+            description,
+            tags,
+            ipfs_api,
+        } => {
             let file = file
                 .canonicalize()
                 .with_context(|| format!("cannot open {}", file.display()))?;
@@ -200,8 +269,35 @@ async fn main() -> Result<()> {
             println!("Chunks:     {}", manifest.chunk_count());
             println!("Root hash:  {}", manifest.root_hash);
             println!("Manifest:   {}", manifest_path.display());
-            println!();
-            println!("Share the root hash with a peer so they can download the file.");
+
+            if !ipfs_api.is_empty() {
+                anyhow::ensure!(
+                    manifest.product.is_some() && manifest.content_version.is_some(),
+                    "--ipfs-api requires --product and --version"
+                );
+                let content = IpfsClient::new(ipfs_api)?;
+                let author_peer = growl_p2p::peer_id_at(&cli.data_dir.join("identity.key"))?
+                    .parse::<libp2p::PeerId>()?;
+                let publication = growl_p2p::publish_product(
+                    &content,
+                    &manifest,
+                    &author_peer,
+                    MetadataDraft {
+                        title,
+                        description,
+                        tags,
+                    },
+                )
+                .await?;
+                let publication_path = save_publication(&cli.data_dir, &publication)?;
+                println!("Manifest CID: {}", publication.metadata.manifest_cid);
+                println!("Metadata CID: {}", publication.metadata_cid);
+                println!("Publication:  {}", publication_path.display());
+                println!("Start `growl seed --indexer <ADDR>` to announce it independently.");
+            } else {
+                println!();
+                println!("Share the root hash with a peer so they can download the file.");
+            }
         }
 
         Command::List => {
@@ -283,7 +379,7 @@ async fn main() -> Result<()> {
             println!("OK: all {} chunks and the Merkle root match.", chunks.len());
         }
 
-        Command::Seed { port, bootstrap, relay, no_mdns } => {
+        Command::Seed { port, bootstrap, relay, indexer, no_mdns } => {
             let files = store.list_files()?;
             let seeding: Vec<_> = files.iter().filter(|f| f.role == FileRole::Seeding).collect();
             if seeding.is_empty() {
@@ -302,15 +398,42 @@ async fn main() -> Result<()> {
                     port,
                     bootstrap,
                     relays: relay,
+                    indexers: indexer.clone(),
                     mdns: !no_mdns,
                     identity_path: Some(cli.data_dir.join("identity.key")),
                 },
             )
             .await?;
 
-            // Announce every seeded file in the DHT.
+            // DHT provider records and IPFS index announcements are independent:
+            // either discovery path remains useful when the other is unavailable.
             for f in &seeding {
                 node.start_providing(&f.root_hash).await;
+                if indexer.is_empty() {
+                    continue;
+                }
+                match load_publication(&cli.data_dir, &f.root_hash) {
+                    Ok(Some(publication)) => {
+                        for address in &indexer {
+                            let indexer_peer = growl_p2p::peer_id_from_addr(address)?;
+                            match node.index_product(indexer_peer, publication.clone()).await {
+                                Ok(()) => println!("Indexed {} at {indexer_peer}", f.name),
+                                Err(error) => eprintln!(
+                                    "Indexer {indexer_peer} rejected {}: {error}; DHT seeding continues",
+                                    f.name
+                                ),
+                            }
+                        }
+                    }
+                    Ok(None) => eprintln!(
+                        "No IPFS publication for {}; DHT provider record is still announced",
+                        f.name
+                    ),
+                    Err(error) => eprintln!(
+                        "Cannot load publication for {}: {error}; DHT seeding continues",
+                        f.name
+                    ),
+                }
             }
 
             println!();
@@ -335,6 +458,75 @@ async fn main() -> Result<()> {
             }
         }
 
+        Command::Search {
+            query,
+            indexer,
+            ipfs_api,
+            limit,
+            port,
+            bootstrap,
+            relay,
+            no_mdns,
+        } => {
+            let content = IpfsClient::new(ipfs_api)?;
+            let node = Node::start(
+                Arc::new(Mutex::new(store)),
+                growl_p2p::NodeConfig {
+                    port,
+                    bootstrap,
+                    relays: relay,
+                    indexers: indexer.clone(),
+                    mdns: !no_mdns,
+                    identity_path: Some(cli.data_dir.join("identity.key")),
+                },
+            )
+            .await?;
+            let mut seen = std::collections::HashSet::new();
+            let mut successful_indexes = 0usize;
+            let mut verified_results = 0usize;
+
+            for address in &indexer {
+                let indexer_peer = growl_p2p::peer_id_from_addr(address)?;
+                match node.search_index(indexer_peer, query.clone(), limit).await {
+                    Ok(products) => {
+                        successful_indexes += 1;
+                        for indexed in products {
+                            if !seen.insert(indexed.publication.metadata_cid.clone()) {
+                                continue;
+                            }
+                            match growl_p2p::verify_publication(&content, &indexed.publication).await {
+                                Ok(verified) => {
+                                    verified_results += 1;
+                                    let metadata = &verified.publication.metadata;
+                                    println!("{} — {} v{}", metadata.title, metadata.product, metadata.content_version);
+                                    println!("  File:     {} ({} bytes)", verified.manifest.name, verified.manifest.size);
+                                    println!("  Root:     {}", verified.manifest.root_hash);
+                                    println!("  Metadata: {}", verified.publication.metadata_cid);
+                                    println!("  Author:   {}", metadata.author_peer);
+                                    if !metadata.tags.is_empty() {
+                                        println!("  Tags:     {}", metadata.tags.join(", "));
+                                    }
+                                    println!();
+                                }
+                                Err(error) => eprintln!(
+                                    "Rejected result {} from {indexer_peer}: {error}",
+                                    indexed.publication.metadata_cid
+                                ),
+                            }
+                        }
+                    }
+                    Err(error) => eprintln!("Indexer {indexer_peer} unavailable: {error}"),
+                }
+            }
+            node.shutdown().await;
+            anyhow::ensure!(successful_indexes > 0, "no independent indexer responded");
+            if verified_results == 0 {
+                println!("No verified products found.");
+            } else {
+                println!("{verified_results} verified result(s). Download by root hash with `growl download`.");
+            }
+        }
+
         Command::Download { root_hash, output, port, bootstrap, relay, no_mdns } => {
             let shared = Arc::new(Mutex::new(store));
             let node = Node::start(
@@ -343,6 +535,7 @@ async fn main() -> Result<()> {
                     port,
                     bootstrap,
                     relays: relay,
+                    indexers: vec![],
                     mdns: !no_mdns,
                     identity_path: Some(cli.data_dir.join("identity.key")),
                 },

@@ -493,6 +493,21 @@ async fn verify_and_store(
     payments.apply_verification(&purchase.id, profile_id, verification).map_err(|e| e.to_string())
 }
 
+fn configured_peers(name: &str) -> Vec<String> {
+    std::env::var(name)
+        .ok()
+        .into_iter()
+        .flat_map(|value| {
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 pub fn run() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -526,8 +541,9 @@ pub fn run() {
                 store.clone(),
                 growl_p2p::NodeConfig {
                     port: 0,
-                    bootstrap: vec![],
-                    relays: vec![],
+                    bootstrap: configured_peers("GROWL_BOOTSTRAP"),
+                    relays: configured_peers("GROWL_RELAYS"),
+                    indexers: configured_peers("GROWL_INDEXERS"),
                     mdns: true,
                     identity_path: Some(data_dir.join("identity.key")),
                 },

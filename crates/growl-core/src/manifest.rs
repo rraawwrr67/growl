@@ -136,6 +136,87 @@ impl Manifest {
         })
     }
 
+    /// Verify every content-addressed field without reading the payload file.
+    ///
+    /// A manifest received from IPFS or another peer is untrusted until its
+    /// chunk hashes reproduce the advertised Merkle root and its lengths are
+    /// internally consistent.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.name.is_empty() || self.name.len() > 1024 {
+            return Err(CoreError::InvalidManifest("invalid file name".into()));
+        }
+        if self.chunk_size == 0 {
+            return Err(CoreError::InvalidManifest("chunk size is zero".into()));
+        }
+        if self.chunk_hashes.is_empty() {
+            return Err(CoreError::InvalidManifest("manifest has no chunks".into()));
+        }
+
+        let mut leaves = Vec::with_capacity(self.chunk_hashes.len());
+        for hash in &self.chunk_hashes {
+            leaves.push(crate::hash_from_hex(hash)?);
+        }
+        let actual_root = merkle_root(&leaves)?;
+        if actual_root != crate::hash_from_hex(&self.root_hash)? {
+            return Err(CoreError::InvalidManifest("Merkle root mismatch".into()));
+        }
+
+        let expected_size = match self.algo.as_str() {
+            "fixed" => {
+                if !self.chunk_lengths.is_empty() {
+                    return Err(CoreError::InvalidManifest(
+                        "fixed-size manifest contains explicit chunk lengths".into(),
+                    ));
+                }
+                let full_chunks = self.chunk_hashes.len().saturating_sub(1) as u64;
+                let full_size = full_chunks.checked_mul(self.chunk_size as u64).ok_or_else(|| {
+                    CoreError::InvalidManifest("file size overflows u64".into())
+                })?;
+                let last = self.chunk_len(self.chunk_count() - 1).ok_or_else(|| {
+                    CoreError::InvalidManifest("missing last chunk".into())
+                })?;
+                if self.chunk_count() > 1 && last == 0 {
+                    return Err(CoreError::InvalidManifest("empty non-initial chunk".into()));
+                }
+                full_size.checked_add(last).ok_or_else(|| {
+                    CoreError::InvalidManifest("file size overflows u64".into())
+                })?
+            }
+            "fastcdc" => {
+                if self.chunk_lengths.len() != self.chunk_hashes.len() {
+                    return Err(CoreError::InvalidManifest(
+                        "chunk length count mismatch".into(),
+                    ));
+                }
+                if self.chunk_lengths.iter().any(|length| *length == 0) && self.size > 0 {
+                    return Err(CoreError::InvalidManifest("empty CDC chunk".into()));
+                }
+                self.chunk_lengths.iter().try_fold(0u64, |total, length| {
+                    total.checked_add(*length).ok_or_else(|| {
+                        CoreError::InvalidManifest("file size overflows u64".into())
+                    })
+                })?
+            }
+            other => {
+                return Err(CoreError::InvalidManifest(format!(
+                    "unsupported chunking algorithm {other:?}"
+                )))
+            }
+        };
+        if expected_size != self.size {
+            return Err(CoreError::InvalidManifest(format!(
+                "size mismatch: expected {expected_size}, got {}",
+                self.size
+            )));
+        }
+        if self.product.is_some() != self.content_version.is_some() {
+            return Err(CoreError::InvalidManifest(
+                "product and content version must be set together".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Expected byte length of chunk `index`.
     pub fn chunk_len(&self, index: u64) -> Option<u64> {
         if index >= self.chunk_count() {
@@ -228,5 +309,30 @@ mod tests {
         };
         assert_eq!(m.chunk_len(0), Some(0));
         assert_eq!(m.chunk_len(1), None);
+        m.validate().unwrap();
+    }
+
+    #[test]
+    fn validation_rejects_tampered_root_and_inconsistent_size() {
+        let mut manifest = Manifest {
+            version: 1,
+            name: "release.bin".into(),
+            size: 1,
+            chunk_size: 1024,
+            chunk_hashes: vec![crate::hash_to_hex(&crate::sha256(&[7]))],
+            root_hash: crate::hash_to_hex(&crate::sha256(&[7])),
+            algo: "fixed".into(),
+            product: Some("product".into()),
+            content_version: Some(1),
+            chunk_lengths: vec![],
+        };
+        manifest.validate().unwrap();
+
+        let original_root = manifest.root_hash.clone();
+        manifest.root_hash = crate::hash_to_hex(&crate::sha256(&[8]));
+        assert!(manifest.validate().is_err());
+        manifest.root_hash = original_root;
+        manifest.size = 2 * manifest.chunk_size as u64;
+        assert!(manifest.validate().is_err());
     }
 }

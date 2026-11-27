@@ -30,7 +30,11 @@ use growl_payments::PaymentNetwork;
 use growl_store::econ::ReceiptDirection;
 use growl_store::Store;
 
-use crate::protocol::{GrowlRequest, GrowlResponse, PROTOCOL_NAME};
+use crate::protocol::{
+    GrowlRequest, GrowlResponse, IndexRequest, IndexResponse, IndexedProduct,
+    INDEX_PROTOCOL_NAME, PROTOCOL_NAME,
+};
+use crate::PublishedProduct;
 
 /// Shared handle to the local store (rusqlite Connection is Send, not Sync).
 pub type SharedStore = Arc<Mutex<Store>>;
@@ -71,6 +75,9 @@ const MAX_ESTABLISHED_PER_PEER: u32 = 4;
 const MAX_REQUESTS_PER_PEER_PER_SECOND: u32 = 120;
 const MAX_REJECTED_REQUESTS_BEFORE_DISCONNECT: u32 = 16;
 
+const MAX_INDEX_REQUEST_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_INDEX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+
 #[derive(NetworkBehaviour)]
 pub struct GrowlBehaviour {
     mdns: Toggle<mdns::tokio::Behaviour>,
@@ -80,6 +87,7 @@ pub struct GrowlBehaviour {
     relay_client: relay::client::Behaviour,
     dcutr: dcutr::Behaviour,
     exchange: request_response::json::Behaviour<GrowlRequest, GrowlResponse>,
+    index: request_response::json::Behaviour<IndexRequest, IndexResponse>,
     limits: libp2p_connection_limits::Behaviour,
 }
 
@@ -93,6 +101,9 @@ pub struct NodeConfig {
     /// Circuit Relay v2 servers. The node requests a reservation on each one
     /// and advertises the resulting `/p2p-circuit` address as a fallback.
     pub relays: Vec<String>,
+    /// Independent product indexers as multiaddrs with `/p2p/<PeerId>`.
+    /// Any subset can be used; none is required for DHT provider discovery.
+    pub indexers: Vec<String>,
     /// Enable mDNS local-network discovery (default true).
     pub mdns: bool,
     /// Where the node identity (Ed25519 keypair) is persisted. Stable
@@ -141,6 +152,17 @@ enum Command {
         root_hash: String,
         reply: oneshot::Sender<Vec<PeerId>>,
     },
+    IndexProduct {
+        indexer: PeerId,
+        publication: PublishedProduct,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    SearchIndex {
+        indexer: PeerId,
+        query: String,
+        limit: u32,
+        reply: oneshot::Sender<Result<Vec<IndexedProduct>, String>>,
+    },
     Shutdown,
 }
 
@@ -150,6 +172,8 @@ enum PendingKind {
     /// Fire-and-forget receipt delivery.
     Receipt,
     TransferReceipt(oneshot::Sender<Result<TransferAttestation, String>>),
+    Index(oneshot::Sender<Result<(), String>>),
+    Search(oneshot::Sender<Result<Vec<IndexedProduct>, String>>),
 }
 
 struct ProviderSearch {
@@ -225,6 +249,19 @@ impl Node {
                         .with_request_timeout(REQUEST_TIMEOUT)
                         .with_max_concurrent_streams(MAX_CONCURRENT_STREAMS),
                 );
+                let index_codec = request_response::json::codec::Codec::<IndexRequest, IndexResponse>::default()
+                    .set_request_size_maximum(MAX_INDEX_REQUEST_BYTES)
+                    .set_response_size_maximum(MAX_INDEX_RESPONSE_BYTES);
+                let index = request_response::json::Behaviour::with_codec(
+                    index_codec,
+                    [(
+                        StreamProtocol::new(INDEX_PROTOCOL_NAME),
+                        request_response::ProtocolSupport::Full,
+                    )],
+                    request_response::Config::default()
+                        .with_request_timeout(Duration::from_secs(60))
+                        .with_max_concurrent_streams(32),
+                );
 
                 GrowlBehaviour {
                     mdns: Toggle::from(mdns_behaviour),
@@ -240,6 +277,7 @@ impl Node {
                     relay_client,
                     dcutr: dcutr::Behaviour::new(peer_id),
                     exchange,
+                    index,
                     limits: libp2p_connection_limits::Behaviour::new(connection_limits()),
                 }
             })?
@@ -282,7 +320,16 @@ impl Node {
             pending_relays.insert(relay_peer, relay_addr);
         }
 
-        if !bootstrap.is_empty() || !relays.is_empty() {
+        for addr_str in &config.indexers {
+            let (indexer, address) = parse_bootstrap_addr(addr_str)
+                .map_err(|e| anyhow::anyhow!("invalid indexer address {addr_str:?}: {e}"))?;
+            info!("independent indexer: {indexer} at {address}");
+            swarm.add_peer_address(indexer, address.clone());
+            swarm.behaviour_mut().kad.add_address(&indexer, address.clone());
+            swarm.behaviour_mut().autonat.add_server(indexer, Some(address));
+        }
+
+        if !bootstrap.is_empty() || !relays.is_empty() || !config.indexers.is_empty() {
             if let Err(e) = swarm.behaviour_mut().kad.bootstrap() {
                 warn!("kad bootstrap failed: {e:?}");
             }
@@ -449,6 +496,45 @@ impl Node {
         }
     }
 
+    /// Announce a content-addressed publication to one independent indexer.
+    pub async fn index_product(
+        &self,
+        indexer: PeerId,
+        publication: PublishedProduct,
+    ) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::IndexProduct {
+                indexer,
+                publication,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| "node is down".to_string())?;
+        rx.await.map_err(|_| "node is down".to_string())?
+    }
+
+    /// Search one independent indexer. Results remain untrusted until the
+    /// caller resolves them through `verify_publication`.
+    pub async fn search_index(
+        &self,
+        indexer: PeerId,
+        query: String,
+        limit: u32,
+    ) -> Result<Vec<IndexedProduct>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::SearchIndex {
+                indexer,
+                query,
+                limit,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| "node is down".to_string())?;
+        rx.await.map_err(|_| "node is down".to_string())?
+    }
+
     /// Stop the node.
     pub async fn shutdown(self) {
         let _ = self.cmd_tx.send(Command::Shutdown).await;
@@ -465,8 +551,13 @@ pub fn peer_id_at(path: &std::path::Path) -> anyhow::Result<String> {
     Ok(key.public().to_peer_id().to_string())
 }
 
+/// Extract the authenticated peer identity from a configured node address.
+pub fn peer_id_from_addr(address: &str) -> anyhow::Result<PeerId> {
+    parse_bootstrap_addr(address).map(|(peer, _)| peer)
+}
+
 /// "/ip4/1.2.3.4/tcp/4001/p2p/<PeerId>" -> (PeerId, "/ip4/1.2.3.4/tcp/4001")
-fn parse_bootstrap_addr(s: &str) -> anyhow::Result<(PeerId, Multiaddr)> {
+pub(crate) fn parse_bootstrap_addr(s: &str) -> anyhow::Result<(PeerId, Multiaddr)> {
     let mut addr: Multiaddr = s.parse()?;
     let mut peer = None;
     // Strip a trailing /p2p/<PeerId> (possibly several) from the address.
@@ -563,6 +654,7 @@ async fn event_loop(
 ) {
     let mut peers: HashSet<PeerId> = HashSet::new();
     let mut pending: HashMap<request_response::OutboundRequestId, PendingKind> = HashMap::new();
+    let mut index_pending: HashMap<request_response::OutboundRequestId, PendingKind> = HashMap::new();
     let mut provider_searches: HashMap<kad::QueryId, ProviderSearch> = HashMap::new();
     let mut request_limits = RequestRateLimiter::default();
     // Content we want to announce; retried until the DHT accepts it.
@@ -639,6 +731,28 @@ async fn event_loop(
                                 let _ = reply.send(vec![]);
                             }
                         }
+                    }
+                    Command::IndexProduct { indexer, publication, reply } => {
+                        if index_pending.len() >= MAX_PENDING_OUTBOUND_REQUESTS {
+                            let _ = reply.send(Err("too many pending index requests".into()));
+                            continue;
+                        }
+                        let id = swarm.behaviour_mut().index.send_request(
+                            &indexer,
+                            IndexRequest::Publish { publication },
+                        );
+                        index_pending.insert(id, PendingKind::Index(reply));
+                    }
+                    Command::SearchIndex { indexer, query, limit, reply } => {
+                        if index_pending.len() >= MAX_PENDING_OUTBOUND_REQUESTS {
+                            let _ = reply.send(Err("too many pending index requests".into()));
+                            continue;
+                        }
+                        let id = swarm.behaviour_mut().index.send_request(
+                            &indexer,
+                            IndexRequest::Search { query, limit },
+                        );
+                        index_pending.insert(id, PendingKind::Search(reply));
                     }
                     Command::Shutdown => {
                         info!("node shutting down");
@@ -830,6 +944,37 @@ async fn event_loop(
                         }
                     }
 
+                    SwarmEvent::Behaviour(GrowlBehaviourEvent::Index(
+                        request_response::Event::Message { message, .. },
+                    )) => match message {
+                        request_response::Message::Request { channel, .. } => {
+                            let _ = swarm.behaviour_mut().index.send_response(
+                                channel,
+                                IndexResponse::Rejected {
+                                    reason: "this node is not an indexer".into(),
+                                },
+                            );
+                        }
+                        request_response::Message::Response { request_id, response } => {
+                            if let Some(kind) = index_pending.remove(&request_id) {
+                                deliver_index_response(kind, response);
+                            }
+                        }
+                    },
+
+                    SwarmEvent::Behaviour(GrowlBehaviourEvent::Index(
+                        request_response::Event::OutboundFailure { request_id, error, .. },
+                    )) => {
+                        if let Some(kind) = index_pending.remove(&request_id) {
+                            let message = format!("index request failed: {error:?}");
+                            match kind {
+                                PendingKind::Index(tx) => { let _ = tx.send(Err(message)); }
+                                PendingKind::Search(tx) => { let _ = tx.send(Err(message)); }
+                                _ => {}
+                            }
+                        }
+                    }
+
                     SwarmEvent::Behaviour(GrowlBehaviourEvent::Exchange(
                         request_response::Event::Message { peer, message, .. },
                     )) => match message {
@@ -874,6 +1019,7 @@ async fn event_loop(
                                     debug!("receipt delivery failed: {msg}");
                                 }
                                 PendingKind::TransferReceipt(tx) => { let _ = tx.send(Err(msg)); }
+                                _ => {}
                             }
                         }
                     }
@@ -1049,6 +1195,36 @@ fn read_chunk(path: &PathBuf, manifest_json: &str, index: u64) -> Option<Vec<u8>
     Some(buf)
 }
 
+fn deliver_index_response(kind: PendingKind, response: IndexResponse) {
+    match (kind, response) {
+        (PendingKind::Index(tx), IndexResponse::Indexed) => {
+            let _ = tx.send(Ok(()));
+        }
+        (PendingKind::Index(tx), IndexResponse::Rejected { reason }) => {
+            let _ = tx.send(Err(reason));
+        }
+        (PendingKind::Search(tx), IndexResponse::SearchResults { products }) => {
+            let _ = tx.send(Ok(products));
+        }
+        (PendingKind::Search(tx), IndexResponse::Rejected { reason }) => {
+            let _ = tx.send(Err(reason));
+        }
+        (PendingKind::Index(tx), IndexResponse::RateLimited) => {
+            let _ = tx.send(Err("indexer rate limited the publication".into()));
+        }
+        (PendingKind::Search(tx), IndexResponse::RateLimited) => {
+            let _ = tx.send(Err("indexer rate limited the search".into()));
+        }
+        (PendingKind::Index(tx), _) => {
+            let _ = tx.send(Err("indexer returned an invalid publish response".into()));
+        }
+        (PendingKind::Search(tx), _) => {
+            let _ = tx.send(Err("indexer returned an invalid search response".into()));
+        }
+        _ => {}
+    }
+}
+
 fn deliver_response(kind: PendingKind, response: GrowlResponse) {
     match (kind, response) {
         (PendingKind::Manifest(tx), GrowlResponse::Manifest { manifest }) => {
@@ -1073,6 +1249,7 @@ fn deliver_response(kind: PendingKind, response: GrowlResponse) {
         (PendingKind::TransferReceipt(tx), _) => {
             let _ = tx.send(Err("peer returned an invalid transfer response".into()));
         }
+        _ => {}
     }
 }
 
