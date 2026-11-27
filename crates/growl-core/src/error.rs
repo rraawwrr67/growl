@@ -11,6 +11,9 @@ pub enum CoreError {
     #[error("manifest serialization error: {0}")]
     ManifestSerde(String),
 
+    #[error("invalid manifest: {0}")]
+    InvalidManifest(String),
+
     #[error("chunk verification failed at index {index}: expected {expected}, got {actual}")]
     ChunkMismatch {
         index: u64,

@@ -46,3 +46,34 @@ pub enum GrowlResponse {
     /// The sender exceeded the per-peer request budget and should back off.
     RateLimited,
 }
+
+
+/// Independent product indexers use a separate protocol from file exchange.
+pub const INDEX_PROTOCOL_NAME: &str = "/growl/index/1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum IndexRequest {
+    /// The indexer must resolve and verify both CIDs itself before accepting.
+    Publish {
+        publication: crate::discovery::PublishedProduct,
+    },
+    Search {
+        query: String,
+        limit: u32,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IndexedProduct {
+    pub publication: crate::discovery::PublishedProduct,
+    pub name: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum IndexResponse {
+    Indexed,
+    SearchResults { products: Vec<IndexedProduct> },
+    Rejected { reason: String },
+    RateLimited,
+}

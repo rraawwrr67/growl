@@ -459,7 +459,9 @@ fn countersign_and_record(
 fn load_local_manifest(store: &SharedStore, root_hash: &str) -> Option<Manifest> {
     let store = store.lock().unwrap();
     let entry = store.get_file(root_hash).ok()?;
-    Manifest::from_json(&entry.manifest_json).ok()
+    let manifest = Manifest::from_json(&entry.manifest_json).ok()?;
+    manifest.validate().ok()?;
+    Some(manifest)
 }
 
 /// Ask known providers for the manifest, retrying until `deadline`.
@@ -477,10 +479,14 @@ async fn fetch_manifest(
         for peer in &peers {
             match node.get_manifest(*peer, root_hash).await {
                 Ok(Some(m)) => {
-                    anyhow::ensure!(
-                        m.root_hash == root_hash,
-                        "peer sent a manifest with the wrong root hash"
-                    );
+                    if m.root_hash != root_hash {
+                        debug!("{peer} sent a manifest with the wrong root hash");
+                        continue;
+                    }
+                    if let Err(error) = m.validate() {
+                        debug!("{peer} sent an invalid manifest: {error}");
+                        continue;
+                    }
                     return Ok(m);
                 }
                 Ok(None) => debug!("{peer} does not have {root_hash}"),
