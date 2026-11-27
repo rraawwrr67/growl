@@ -1,0 +1,24 @@
+[package]
+name = "growl-auth"
+description = "Local SIWE and TON Proof authentication for Growl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = "0.22"
+ed25519-dalek = "2"
+hex.workspace = true
+k256 = { version = "0.13", features = ["ecdsa"] }
+rand = "0.8"
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sha3 = "0.10"
+thiserror.workspace = true
+time = { version = "0.3", features = ["formatting", "parsing"] }
+tonlib-core = "0.26"
+
+[dev-dependencies]
+ed25519-dalek = { version = "2", features = ["rand_core"] }

@@ -113,6 +113,9 @@ enum Command {
         /// Can be passed multiple times.
         #[arg(long)]
         bootstrap: Vec<String>,
+        /// Circuit Relay v2 address including /p2p/<PeerId>; repeatable.
+        #[arg(long)]
+        relay: Vec<String>,
         /// Disable mDNS local discovery (pure DHT mode).
         #[arg(long)]
         no_mdns: bool,
@@ -130,6 +133,9 @@ enum Command {
         /// DHT bootstrap peer, e.g. /ip4/1.2.3.4/tcp/4001/p2p/<PeerId>.
         #[arg(long)]
         bootstrap: Vec<String>,
+        /// Circuit Relay v2 address including /p2p/<PeerId>; repeatable.
+        #[arg(long)]
+        relay: Vec<String>,
         /// Disable mDNS local discovery (pure DHT mode).
         #[arg(long)]
         no_mdns: bool,
@@ -277,7 +283,7 @@ async fn main() -> Result<()> {
             println!("OK: all {} chunks and the Merkle root match.", chunks.len());
         }
 
-        Command::Seed { port, bootstrap, no_mdns } => {
+        Command::Seed { port, bootstrap, relay, no_mdns } => {
             let files = store.list_files()?;
             let seeding: Vec<_> = files.iter().filter(|f| f.role == FileRole::Seeding).collect();
             if seeding.is_empty() {
@@ -295,6 +301,7 @@ async fn main() -> Result<()> {
                 growl_p2p::NodeConfig {
                     port,
                     bootstrap,
+                    relays: relay,
                     mdns: !no_mdns,
                     identity_path: Some(cli.data_dir.join("identity.key")),
                 },
@@ -328,13 +335,14 @@ async fn main() -> Result<()> {
             }
         }
 
-        Command::Download { root_hash, output, port, bootstrap, no_mdns } => {
+        Command::Download { root_hash, output, port, bootstrap, relay, no_mdns } => {
             let shared = Arc::new(Mutex::new(store));
             let node = Node::start(
                 shared.clone(),
                 growl_p2p::NodeConfig {
                     port,
                     bootstrap,
+                    relays: relay,
                     mdns: !no_mdns,
                     identity_path: Some(cli.data_dir.join("identity.key")),
                 },

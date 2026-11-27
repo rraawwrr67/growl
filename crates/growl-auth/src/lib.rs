@@ -1,0 +1,980 @@
+//! Local, non-custodial wallet authentication.
+//!
+//! Authentication consumes a single-use SQLite challenge and never sends a
+//! blockchain transaction. A session token is returned to the UI; only its
+//! SHA-256 hash is persisted.
+
+mod evm;
+mod ton;
+
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rand::{rngs::OsRng, RngCore};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use time::{format_description::well_known::Rfc3339, OffsetDateTime};
+use thiserror::Error;
+
+const CHALLENGE_TTL_MS: i64 = 5 * 60 * 1000;
+const SESSION_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const TON_CLOCK_SKEW_SECONDS: u64 = 120;
+const EVM_DOMAIN_SUFFIX: &str = " wants you to sign in with your Ethereum account:";
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS profiles (
+    id            TEXT PRIMARY KEY,
+    settings_json TEXT NOT NULL DEFAULT '{}',
+    created_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS wallets (
+    wallet_key        TEXT PRIMARY KEY,
+    profile_id        TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    network           TEXT NOT NULL CHECK (network IN ('evm', 'ton')),
+    address           TEXT NOT NULL,
+    chain_id          INTEGER NOT NULL,
+    public_key        TEXT,
+    created_at_ms     INTEGER NOT NULL,
+    last_verified_ms  INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_wallets_profile ON wallets(profile_id);
+
+CREATE TABLE IF NOT EXISTS auth_challenges (
+    id            TEXT PRIMARY KEY,
+    network       TEXT NOT NULL CHECK (network IN ('evm', 'ton')),
+    address       TEXT,
+    chain_id      INTEGER,
+    nonce         TEXT NOT NULL,
+    message       TEXT,
+    payload       TEXT,
+    domain        TEXT NOT NULL,
+    uri           TEXT NOT NULL,
+    issued_at_ms  INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_auth_challenges_expiry
+    ON auth_challenges(expires_at_ms);
+
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    token_hash    TEXT PRIMARY KEY,
+    profile_id    TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+    created_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_auth_sessions_profile ON auth_sessions(profile_id);
+"#;
+
+#[derive(Debug, Error)]
+pub enum AuthError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid wallet address: {0}")]
+    InvalidAddress(String),
+    #[error("invalid chain id")]
+    InvalidChain,
+    #[error("authentication challenge is unknown or already used")]
+    InvalidChallenge,
+    #[error("authentication challenge expired")]
+    ChallengeExpired,
+    #[error("invalid SIWE message")]
+    InvalidMessage,
+    #[error("invalid wallet signature")]
+    InvalidSignature,
+    #[error("invalid TON proof")]
+    InvalidProof,
+    #[error("invalid TON wallet state init: {0}")]
+    InvalidStateInit(&'static str),
+    #[error("session is unknown or expired")]
+    InvalidSession,
+    #[error("wallet is already linked to another profile")]
+    WalletAlreadyLinked,
+    #[error("system clock is before the Unix epoch")]
+    InvalidClock,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WalletNetwork {
+    Evm,
+    Ton,
+}
+
+impl WalletNetwork {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Evm => "evm",
+            Self::Ton => "ton",
+        }
+    }
+
+    fn from_str(value: &str) -> Result<Self, AuthError> {
+        match value {
+            "evm" => Ok(Self::Evm),
+            "ton" => Ok(Self::Ton),
+            _ => Err(AuthError::InvalidChallenge),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthChallenge {
+    pub id: String,
+    pub network: WalletNetwork,
+    pub address: Option<String>,
+    pub chain_id: Option<i64>,
+    pub nonce: String,
+    pub message: Option<String>,
+    pub payload: Option<String>,
+    pub domain: String,
+    pub uri: String,
+    pub issued_at: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TonDomain {
+    pub length_bytes: u32,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TonProof {
+    pub timestamp: u64,
+    pub domain: TonDomain,
+    pub payload: String,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TonAccount {
+    pub address: String,
+    pub chain: String,
+    pub public_key: Option<String>,
+    pub wallet_state_init: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WalletIdentity {
+    pub network: WalletNetwork,
+    pub address: String,
+    pub chain_id: i64,
+    pub created_at_ms: i64,
+    pub last_verified_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Profile {
+    pub id: String,
+    pub created_at_ms: i64,
+    pub wallets: Vec<WalletIdentity>,
+    pub settings: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthOutcome {
+    pub token: String,
+    pub expires_at_ms: i64,
+    pub profile: Profile,
+    pub linked_existing_profile: bool,
+}
+
+struct ChallengeRecord {
+    network: WalletNetwork,
+    address: Option<String>,
+    chain_id: Option<i64>,
+    nonce: String,
+    message: Option<String>,
+    payload: Option<String>,
+    domain: String,
+    issued_at_ms: i64,
+    expires_at_ms: i64,
+}
+
+pub struct AuthStore {
+    conn: Connection,
+    domain: String,
+    uri: String,
+}
+
+impl AuthStore {
+    pub fn open(path: &Path) -> Result<Self, AuthError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        Self::from_connection(Connection::open(path)?)
+    }
+
+    pub fn open_in_memory() -> Result<Self, AuthError> {
+        Self::from_connection(Connection::open_in_memory()?)
+    }
+
+    pub fn with_origin(mut self, domain: impl Into<String>, uri: impl Into<String>) -> Self {
+        self.domain = domain.into();
+        self.uri = uri.into();
+        self
+    }
+
+    fn from_connection(conn: Connection) -> Result<Self, AuthError> {
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self {
+            conn,
+            domain: "growl.app".to_owned(),
+            uri: "https://growl.app".to_owned(),
+        })
+    }
+
+    pub fn create_evm_challenge(
+        &self,
+        address: &str,
+        chain_id: i64,
+    ) -> Result<AuthChallenge, AuthError> {
+        if chain_id <= 0 {
+            return Err(AuthError::InvalidChain);
+        }
+        let address = evm::normalize_address(address)?;
+        let now = now_ms()?;
+        let issued = OffsetDateTime::from_unix_timestamp(now / 1000)
+            .map_err(|_| AuthError::InvalidClock)?;
+        let expires = issued + time::Duration::milliseconds(CHALLENGE_TTL_MS);
+        let issued_at = issued.format(&Rfc3339).map_err(|_| AuthError::InvalidClock)?;
+        let expires_at = expires.format(&Rfc3339).map_err(|_| AuthError::InvalidClock)?;
+        let id = random_hex(16);
+        let nonce = random_hex(16);
+        let message = format!(
+            "{domain} wants you to sign in with your Ethereum account:\n{address}\n\nGrowl authenticates your wallet without a transaction.\n\nURI: {uri}\nVersion: 1\nChain ID: {chain_id}\nNonce: {nonce}\nIssued At: {issued_at}\nExpiration Time: {expires_at}",
+            domain = self.domain,
+            uri = self.uri,
+        );
+        self.conn.execute(
+            "INSERT INTO auth_challenges
+             (id, network, address, chain_id, nonce, message, domain, uri, issued_at_ms, expires_at_ms)
+             VALUES (?1, 'evm', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                id,
+                address,
+                chain_id,
+                nonce,
+                message,
+                self.domain,
+                self.uri,
+                now,
+                now + CHALLENGE_TTL_MS
+            ],
+        )?;
+        Ok(AuthChallenge {
+            id,
+            network: WalletNetwork::Evm,
+            address: Some(address),
+            chain_id: Some(chain_id),
+            nonce,
+            message: Some(message),
+            payload: None,
+            domain: self.domain.clone(),
+            uri: self.uri.clone(),
+            issued_at,
+            expires_at,
+        })
+    }
+
+    pub fn create_ton_challenge(&self) -> Result<AuthChallenge, AuthError> {
+        let now = now_ms()?;
+        let issued = OffsetDateTime::from_unix_timestamp(now / 1000)
+            .map_err(|_| AuthError::InvalidClock)?;
+        let expires = issued + time::Duration::milliseconds(CHALLENGE_TTL_MS);
+        let id = random_hex(16);
+        let nonce = random_hex(32);
+        self.conn.execute(
+            "INSERT INTO auth_challenges
+             (id, network, nonce, payload, domain, uri, issued_at_ms, expires_at_ms)
+             VALUES (?1, 'ton', ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                id,
+                nonce,
+                nonce,
+                self.domain,
+                self.uri,
+                now,
+                now + CHALLENGE_TTL_MS
+            ],
+        )?;
+        Ok(AuthChallenge {
+            id,
+            network: WalletNetwork::Ton,
+            address: None,
+            chain_id: None,
+            nonce: nonce.clone(),
+            message: None,
+            payload: Some(nonce),
+            domain: self.domain.clone(),
+            uri: self.uri.clone(),
+            issued_at: issued.format(&Rfc3339).map_err(|_| AuthError::InvalidClock)?,
+            expires_at: expires.format(&Rfc3339).map_err(|_| AuthError::InvalidClock)?,
+        })
+    }
+
+    pub fn verify_evm(
+        &self,
+        challenge_id: &str,
+        message: &str,
+        signature: &str,
+        link_token: Option<&str>,
+    ) -> Result<AuthOutcome, AuthError> {
+        let challenge = self.challenge(challenge_id, WalletNetwork::Evm)?;
+        let now = now_ms()?;
+        ensure_fresh(&challenge, now)?;
+        let expected_message = challenge.message.as_deref().ok_or(AuthError::InvalidMessage)?;
+        if message != expected_message {
+            return Err(AuthError::InvalidMessage);
+        }
+        let parsed = evm::parse_siwe(message)?;
+        let expected_address = challenge.address.as_deref().ok_or(AuthError::InvalidChallenge)?;
+        if parsed.address != expected_address
+            || parsed.chain_id != challenge.chain_id.ok_or(AuthError::InvalidChallenge)?
+            || parsed.nonce != challenge.nonce
+            || parsed.issued_at.unix_timestamp() != challenge.issued_at_ms / 1000
+            || parsed.expiration.is_none()
+        {
+            return Err(AuthError::InvalidMessage);
+        }
+        if evm::recover_address(message, signature)? != expected_address {
+            return Err(AuthError::InvalidSignature);
+        }
+        let wallet_key = format!("evm:{expected_address}");
+        self.complete_auth(
+            challenge_id,
+            wallet_key,
+            WalletNetwork::Evm,
+            expected_address.to_owned(),
+            parsed.chain_id,
+            None,
+            link_token,
+            now,
+        )
+    }
+
+    pub fn verify_ton(
+        &self,
+        challenge_id: &str,
+        account: &TonAccount,
+        proof: &TonProof,
+        link_token: Option<&str>,
+    ) -> Result<AuthOutcome, AuthError> {
+        let challenge = self.challenge(challenge_id, WalletNetwork::Ton)?;
+        let now = now_ms()?;
+        ensure_fresh(&challenge, now)?;
+        if !matches!(account.chain.as_str(), "-239" | "-3") {
+            return Err(AuthError::InvalidChain);
+        }
+        let now_seconds = (now / 1000).max(0) as u64;
+        let earliest = (challenge.issued_at_ms / 1000).max(0) as u64;
+        if proof.timestamp < earliest.saturating_sub(TON_CLOCK_SKEW_SECONDS)
+            || proof.timestamp > now_seconds.saturating_add(TON_CLOCK_SKEW_SECONDS)
+        {
+            return Err(AuthError::InvalidProof);
+        }
+        let payload = challenge.payload.as_deref().ok_or(AuthError::InvalidProof)?;
+        let (address, public_key) =
+            ton::verify_proof(account, &challenge.domain, payload, proof)?;
+        let normalized_address = format!("{}:{}", address.workchain, hex::encode(address.hash));
+        let chain_id = account.chain.parse::<i64>().map_err(|_| AuthError::InvalidChain)?;
+        let wallet_key = format!("ton:{chain_id}:{normalized_address}");
+        self.complete_auth(
+            challenge_id,
+            wallet_key,
+            WalletNetwork::Ton,
+            normalized_address,
+            chain_id,
+            Some(public_key),
+            link_token,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_auth(
+        &self,
+        challenge_id: &str,
+        wallet_key: String,
+        network: WalletNetwork,
+        address: String,
+        chain_id: i64,
+        public_key: Option<String>,
+        link_token: Option<&str>,
+        now: i64,
+    ) -> Result<AuthOutcome, AuthError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let consumed = tx.execute(
+            "DELETE FROM auth_challenges WHERE id = ?1 AND expires_at_ms > ?2",
+            params![challenge_id, now],
+        )?;
+        if consumed != 1 {
+            return Err(AuthError::InvalidChallenge);
+        }
+        tx.execute("DELETE FROM auth_challenges WHERE expires_at_ms <= ?1", [now])?;
+        tx.execute("DELETE FROM auth_sessions WHERE expires_at_ms <= ?1", [now])?;
+
+        let linked_existing_profile = link_token.is_some();
+        let profile_id = if let Some(token) = link_token {
+            profile_id_for_session(&tx, token, now)?.ok_or(AuthError::InvalidSession)?
+        } else if let Some(profile_id) = profile_id_for_wallet(&tx, &wallet_key)? {
+            profile_id
+        } else {
+            let profile_id = random_hex(16);
+            tx.execute(
+                "INSERT INTO profiles (id, created_at_ms) VALUES (?1, ?2)",
+                params![profile_id, now],
+            )?;
+            profile_id
+        };
+
+        if let Some(owner) = profile_id_for_wallet(&tx, &wallet_key)? {
+            if owner != profile_id {
+                return Err(AuthError::WalletAlreadyLinked);
+            }
+        }
+        tx.execute(
+            "INSERT INTO wallets
+             (wallet_key, profile_id, network, address, chain_id, public_key, created_at_ms, last_verified_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+             ON CONFLICT(wallet_key) DO UPDATE SET
+                chain_id = excluded.chain_id,
+                public_key = COALESCE(excluded.public_key, wallets.public_key),
+                last_verified_ms = excluded.last_verified_ms",
+            params![
+                wallet_key,
+                profile_id,
+                network.as_str(),
+                address,
+                chain_id,
+                public_key,
+                now
+            ],
+        )?;
+
+        let (token, expires_at_ms) = if let Some(token) = link_token {
+            let expires = session_expiry(&tx, token)?.ok_or(AuthError::InvalidSession)?;
+            (token.to_owned(), expires)
+        } else {
+            let token = random_hex(32);
+            let expires = now + SESSION_TTL_MS;
+            tx.execute(
+                "INSERT INTO auth_sessions (token_hash, profile_id, created_at_ms, expires_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![token_hash(&token), profile_id, now, expires],
+            )?;
+            (token, expires)
+        };
+        tx.commit()?;
+        let profile = self.profile(&profile_id)?;
+        Ok(AuthOutcome {
+            token,
+            expires_at_ms,
+            profile,
+            linked_existing_profile,
+        })
+    }
+
+    pub fn resume_session(&self, token: &str) -> Result<Profile, AuthError> {
+        let now = now_ms()?;
+        let profile_id = profile_id_for_session(&self.conn, token, now)?
+            .ok_or(AuthError::InvalidSession)?;
+        self.profile(&profile_id)
+    }
+
+    pub fn logout(&self, token: &str) -> Result<(), AuthError> {
+        self.conn.execute(
+            "DELETE FROM auth_sessions WHERE token_hash = ?1",
+            [token_hash(token)],
+        )?;
+        Ok(())
+    }
+
+    pub fn save_settings(
+        &self,
+        token: &str,
+        settings: serde_json::Value,
+    ) -> Result<Profile, AuthError> {
+        if !settings.is_object() {
+            return Err(AuthError::InvalidMessage);
+        }
+        let now = now_ms()?;
+        let profile_id = profile_id_for_session(&self.conn, token, now)?
+            .ok_or(AuthError::InvalidSession)?;
+        self.conn.execute(
+            "UPDATE profiles SET settings_json = ?2 WHERE id = ?1",
+            params![profile_id, settings.to_string()],
+        )?;
+        self.profile(&profile_id)
+    }
+
+    fn challenge(
+        &self,
+        challenge_id: &str,
+        expected_network: WalletNetwork,
+    ) -> Result<ChallengeRecord, AuthError> {
+        self.conn
+            .query_row(
+                "SELECT network, address, chain_id, nonce, message, payload, domain,
+                        issued_at_ms, expires_at_ms
+                 FROM auth_challenges WHERE id = ?1",
+                [challenge_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, i64>(7)?,
+                        row.get::<_, i64>(8)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or(AuthError::InvalidChallenge)
+            .and_then(
+                |(network, address, chain_id, nonce, message, payload, domain, issued_at_ms, expires_at_ms)| {
+                    let network = WalletNetwork::from_str(&network)?;
+                    if network != expected_network {
+                        return Err(AuthError::InvalidChallenge);
+                    }
+                    Ok(ChallengeRecord {
+                        network,
+                        address,
+                        chain_id,
+                        nonce,
+                        message,
+                        payload,
+                        domain,
+                        issued_at_ms,
+                        expires_at_ms,
+                    })
+                },
+            )
+    }
+
+    fn profile(&self, profile_id: &str) -> Result<Profile, AuthError> {
+        let (created_at_ms, settings_json) = self
+            .conn
+            .query_row(
+                "SELECT created_at_ms, settings_json FROM profiles WHERE id = ?1",
+                [profile_id],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+            .ok_or(AuthError::InvalidSession)?;
+        let mut statement = self.conn.prepare(
+            "SELECT network, address, chain_id, created_at_ms, last_verified_ms
+             FROM wallets WHERE profile_id = ?1 ORDER BY created_at_ms, address",
+        )?;
+        let wallets = statement
+            .query_map([profile_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?
+            .map(|row| {
+                let (network, address, chain_id, created_at_ms, last_verified_ms) = row?;
+                Ok(WalletIdentity {
+                    network: WalletNetwork::from_str(&network)?,
+                    address,
+                    chain_id,
+                    created_at_ms,
+                    last_verified_ms,
+                })
+            })
+            .collect::<Result<Vec<_>, AuthError>>()?;
+        let settings = serde_json::from_str(&settings_json).unwrap_or(serde_json::json!({}));
+        Ok(Profile {
+            id: profile_id.to_owned(),
+            created_at_ms,
+            wallets,
+            settings,
+        })
+    }
+}
+
+fn ensure_fresh(challenge: &ChallengeRecord, now: i64) -> Result<(), AuthError> {
+    let _network = challenge.network;
+    if challenge.expires_at_ms <= now {
+        return Err(AuthError::ChallengeExpired);
+    }
+    Ok(())
+}
+
+fn profile_id_for_wallet(
+    conn: &Connection,
+    wallet_key: &str,
+) -> Result<Option<String>, AuthError> {
+    Ok(conn
+        .query_row(
+            "SELECT profile_id FROM wallets WHERE wallet_key = ?1",
+            [wallet_key],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn profile_id_for_session(
+    conn: &Connection,
+    token: &str,
+    now: i64,
+) -> Result<Option<String>, AuthError> {
+    Ok(conn
+        .query_row(
+            "SELECT profile_id FROM auth_sessions
+             WHERE token_hash = ?1 AND expires_at_ms > ?2",
+            params![token_hash(token), now],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn session_expiry(conn: &Connection, token: &str) -> Result<Option<i64>, AuthError> {
+    Ok(conn
+        .query_row(
+            "SELECT expires_at_ms FROM auth_sessions WHERE token_hash = ?1",
+            [token_hash(token)],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+fn token_hash(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut value = vec![0_u8; bytes];
+    OsRng.fill_bytes(&mut value);
+    hex::encode(value)
+}
+
+fn now_ms() -> Result<i64, AuthError> {
+    let duration = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| AuthError::InvalidClock)?;
+    i64::try_from(duration.as_millis()).map_err(|_| AuthError::InvalidClock)
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::{engine::general_purpose, Engine as _};
+    use ed25519_dalek::Signer;
+    use k256::ecdsa::SigningKey;
+    use sha3::{Digest, Keccak256};
+    use tonlib_core::cell::{BagOfCells, CellBuilder};
+    use tonlib_core::wallet::version_helper::VersionHelper;
+    use tonlib_core::wallet::wallet_version::WalletVersion;
+
+    use super::*;
+
+    fn evm_key(byte: u8) -> (SigningKey, String) {
+        let key = SigningKey::from_bytes((&[byte; 32]).into()).unwrap();
+        let point = key.verifying_key().to_encoded_point(false);
+        let hash = Keccak256::digest(&point.as_bytes()[1..]);
+        (key, format!("0x{}", hex::encode(&hash[12..])))
+    }
+
+    fn sign_evm(key: &SigningKey, message: &str) -> String {
+        let prefix = format!("\x19Ethereum Signed Message:\n{}", message.len());
+        let hash = Keccak256::new()
+            .chain_update(prefix)
+            .chain_update(message)
+            .finalize();
+        let (signature, recovery) = key.sign_prehash_recoverable(&hash).unwrap();
+        let mut bytes = signature.to_bytes().to_vec();
+        bytes.push(recovery.to_byte() + 27);
+        format!("0x{}", hex::encode(bytes))
+    }
+
+    fn ton_state_init(public_key: [u8; 32]) -> (String, String) {
+        let mut data = CellBuilder::new();
+        data.store_u32(32, 0).unwrap()
+            .store_u32(32, 0).unwrap()
+            .store_slice(&public_key).unwrap()
+            .store_bit(false).unwrap();
+        let code = VersionHelper::get_code(WalletVersion::V4R2).unwrap();
+        let mut state = CellBuilder::new();
+        state.store_bit(false).unwrap()
+            .store_bit(false).unwrap()
+            .store_bit(true).unwrap()
+            .store_reference(code).unwrap()
+            .store_bit(true).unwrap()
+            .store_child(data.build().unwrap()).unwrap()
+            .store_bit(false).unwrap();
+        let root = state.build().unwrap();
+        let address = format!("0:{}", hex::encode(root.cell_hash().as_slice()));
+        let boc = BagOfCells::from_root(root).serialize(true).unwrap();
+        (address, general_purpose::STANDARD.encode(boc))
+    }
+
+    fn ton_login(store: &AuthStore, token: Option<&str>) -> AuthOutcome {
+        let challenge = store.create_ton_challenge().unwrap();
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let public_key = signing.verifying_key().to_bytes();
+        let (raw_address, wallet_state_init) = ton_state_init(public_key);
+        let address_hash = hex::decode(raw_address.split(':').nth(1).unwrap()).unwrap();
+        let timestamp = now_ms().unwrap() as u64 / 1000;
+        let domain = TonDomain {
+            length_bytes: "growl.app".len() as u32,
+            value: "growl.app".to_owned(),
+        };
+        let payload = challenge.payload.clone().unwrap();
+        let mut message = b"ton-proof-item-v2/".to_vec();
+        message.extend_from_slice(&0_i32.to_be_bytes());
+        message.extend_from_slice(&address_hash);
+        message.extend_from_slice(&domain.length_bytes.to_le_bytes());
+        message.extend_from_slice(domain.value.as_bytes());
+        message.extend_from_slice(&timestamp.to_le_bytes());
+        message.extend_from_slice(payload.as_bytes());
+        let mut signed = vec![0xff, 0xff];
+        signed.extend_from_slice(b"ton-connect");
+        signed.extend_from_slice(&Sha256::digest(&message));
+        let signature = signing.sign(&Sha256::digest(&signed));
+        store
+            .verify_ton(
+                &challenge.id,
+                &TonAccount {
+                    address: raw_address,
+                    chain: "-239".to_owned(),
+                    public_key: Some(hex::encode(public_key)),
+                    wallet_state_init,
+                },
+                &TonProof {
+                    timestamp,
+                    domain,
+                    payload,
+                    signature: general_purpose::STANDARD.encode(signature.to_bytes()),
+                },
+                token,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn evm_login_resume_logout_and_replay_protection() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let (key, address) = evm_key(7);
+        let challenge = store.create_evm_challenge(&address, 1).unwrap();
+        let message = challenge.message.clone().unwrap();
+        let signature = sign_evm(&key, &message);
+        let outcome = store
+            .verify_evm(&challenge.id, &message, &signature, None)
+            .unwrap();
+        assert_eq!(outcome.profile.wallets.len(), 1);
+        assert_eq!(outcome.profile.wallets[0].address, address);
+        assert_eq!(
+            store.resume_session(&outcome.token).unwrap().id,
+            outcome.profile.id
+        );
+        assert!(matches!(
+            store.verify_evm(&challenge.id, &message, &signature, None),
+            Err(AuthError::InvalidChallenge)
+        ));
+        store.logout(&outcome.token).unwrap();
+        assert!(matches!(
+            store.resume_session(&outcome.token),
+            Err(AuthError::InvalidSession)
+        ));
+    }
+
+    #[test]
+    fn invalid_signature_does_not_consume_challenge() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let (key, address) = evm_key(3);
+        let (other, _) = evm_key(4);
+        let challenge = store.create_evm_challenge(&address, 1).unwrap();
+        let message = challenge.message.clone().unwrap();
+        let wrong = sign_evm(&other, &message);
+        assert!(matches!(
+            store.verify_evm(&challenge.id, &message, &wrong, None),
+            Err(AuthError::InvalidSignature)
+        ));
+        let signature = sign_evm(&key, &message);
+        assert!(store
+            .verify_evm(&challenge.id, &message, &signature, None)
+            .is_ok());
+    }
+
+    #[test]
+    fn same_evm_wallet_survives_chain_change_and_settings_persist() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let (key, address) = evm_key(5);
+        let first = store.create_evm_challenge(&address, 1).unwrap();
+        let first_message = first.message.clone().unwrap();
+        let first_signature = sign_evm(&key, &first_message);
+        let outcome = store
+            .verify_evm(&first.id, &first_message, &first_signature, None)
+            .unwrap();
+        let second = store.create_evm_challenge(&address, 137).unwrap();
+        let second_message = second.message.clone().unwrap();
+        let second_signature = sign_evm(&key, &second_message);
+        let second_outcome = store
+            .verify_evm(&second.id, &second_message, &second_signature, None)
+            .unwrap();
+        assert_eq!(second_outcome.profile.id, outcome.profile.id);
+        assert_eq!(second_outcome.profile.wallets[0].chain_id, 137);
+        let profile = store
+            .save_settings(&outcome.token, serde_json::json!({"theme": "dark"}))
+            .unwrap();
+        assert_eq!(profile.settings["theme"], "dark");
+    }
+
+    #[test]
+    fn additional_wallet_requires_separate_proof() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let (key, address) = evm_key(11);
+        let challenge = store.create_evm_challenge(&address, 1).unwrap();
+        let message = challenge.message.clone().unwrap();
+        let signature = sign_evm(&key, &message);
+        let first = store
+            .verify_evm(&challenge.id, &message, &signature, None)
+            .unwrap();
+        let ton = ton_login(&store, Some(&first.token));
+        assert!(ton.linked_existing_profile);
+        assert_eq!(ton.profile.id, first.profile.id);
+        assert_eq!(ton.profile.wallets.len(), 2);
+    }
+
+    #[test]
+    fn ton_proof_works_and_rejects_tampering() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let outcome = ton_login(&store, None);
+        assert_eq!(outcome.profile.wallets[0].network, WalletNetwork::Ton);
+
+        let challenge = store.create_ton_challenge().unwrap();
+        let account = TonAccount {
+            address: format!("0:{}", "42".repeat(32)),
+            chain: "-239".to_owned(),
+            public_key: Some(hex::encode([0; 32])),
+            wallet_state_init: String::new(),
+        };
+        let proof = TonProof {
+            timestamp: now_ms().unwrap() as u64 / 1000,
+            domain: TonDomain {
+                length_bytes: 9,
+                value: "evil.app".to_owned(),
+            },
+            payload: challenge.payload.clone().unwrap(),
+            signature: general_purpose::STANDARD.encode([0; 64]),
+        };
+        assert!(matches!(
+            store.verify_ton(&challenge.id, &account, &proof, None),
+            Err(AuthError::InvalidProof)
+        ));
+    }
+
+    #[test]
+    fn ton_rejects_advertised_key_and_address_substitution() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[19; 32]);
+        let public_key = signing.verifying_key().to_bytes();
+        let (address, wallet_state_init) = ton_state_init(public_key);
+        let proof = TonProof {
+            timestamp: now_ms().unwrap() as u64 / 1000,
+            domain: TonDomain {
+                length_bytes: 9,
+                value: "growl.app".to_owned(),
+            },
+            payload: String::new(),
+            signature: general_purpose::STANDARD.encode([0; 64]),
+        };
+
+        let challenge = store.create_ton_challenge().unwrap();
+        let mut proof = TonProof {
+            payload: challenge.payload.clone().unwrap(),
+            ..proof.clone()
+        };
+        let wrong_key = TonAccount {
+            address: address.clone(),
+            chain: "-239".to_owned(),
+            public_key: Some(hex::encode([0; 32])),
+            wallet_state_init: wallet_state_init.clone(),
+        };
+        assert!(matches!(
+            store.verify_ton(&challenge.id, &wrong_key, &proof, None),
+            Err(AuthError::InvalidStateInit("public key mismatch"))
+        ));
+
+        let challenge = store.create_ton_challenge().unwrap();
+        proof.payload = challenge.payload.clone().unwrap();
+        let wrong_address = TonAccount {
+            address: format!("0:{}", "42".repeat(32)),
+            chain: "-239".to_owned(),
+            public_key: Some(hex::encode(public_key)),
+            wallet_state_init,
+        };
+        assert!(matches!(
+            store.verify_ton(&challenge.id, &wrong_address, &proof, None),
+            Err(AuthError::InvalidStateInit("address hash mismatch"))
+        ));
+    }
+
+    #[test]
+    fn wallet_cannot_be_linked_to_a_second_profile() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let (key, address) = evm_key(21);
+        let first_challenge = store.create_evm_challenge(&address, 1).unwrap();
+        let first_message = first_challenge.message.clone().unwrap();
+        let first_signature = sign_evm(&key, &first_message);
+        let first = store
+            .verify_evm(&first_challenge.id, &first_message, &first_signature, None)
+            .unwrap();
+        let second = ton_login(&store, None);
+        assert_ne!(first.profile.id, second.profile.id);
+
+        let challenge = store.create_evm_challenge(&address, 1).unwrap();
+        let message = challenge.message.clone().unwrap();
+        let signature = sign_evm(&key, &message);
+        assert!(matches!(
+            store.verify_evm(&challenge.id, &message, &signature, Some(&second.token)),
+            Err(AuthError::WalletAlreadyLinked)
+        ));
+        let retry = store.create_evm_challenge(&address, 1).unwrap();
+        let retry_message = retry.message.clone().unwrap();
+        let retry_signature = sign_evm(&key, &retry_message);
+        assert!(store
+            .verify_evm(&retry.id, &retry_message, &retry_signature, Some(&first.token))
+            .is_ok());
+    }
+
+    #[test]
+    fn expired_challenge_is_rejected() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let (key, address) = evm_key(12);
+        let challenge = store.create_evm_challenge(&address, 1).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE auth_challenges SET expires_at_ms = 0 WHERE id = ?1",
+                [&challenge.id],
+            )
+            .unwrap();
+        let message = challenge.message.clone().unwrap();
+        let signature = sign_evm(&key, &message);
+        assert!(matches!(
+            store.verify_evm(&challenge.id, &message, &signature, None),
+            Err(AuthError::ChallengeExpired)
+        ));
+    }
+}

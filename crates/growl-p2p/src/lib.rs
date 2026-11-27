@@ -8,7 +8,12 @@
 pub mod download;
 pub mod node;
 pub mod protocol;
+pub mod relay;
 
-pub use download::{download_file, DownloadProgress, DownloadSummary};
-pub use node::{peer_id_at, Node, NodeConfig, NodeEvent};
+pub use download::{
+    download_file, download_file_with_web3, DownloadProgress, DownloadSummary,
+    SharedPaymentStore, Web3Download,
+};
+pub use node::{peer_id_at, Node, NodeConfig, NodeEvent, SeederAccounts};
 pub use protocol::{GrowlRequest, GrowlResponse, PROTOCOL_NAME};
+pub use relay::{run_relay, RelayConfig};

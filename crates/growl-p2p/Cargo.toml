@@ -9,7 +9,9 @@ license.workspace = true
 growl-core.workspace = true
 growl-store.workspace = true
 growl-econ.workspace = true
+growl-payments = { path = "../growl-payments" }
 libp2p.workspace = true
+libp2p-connection-limits.workspace = true
 tokio.workspace = true
 futures.workspace = true
 serde.workspace = true
@@ -18,3 +20,6 @@ hex.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
+
+[dev-dependencies]
+growl-auth = { path = "../growl-auth" }

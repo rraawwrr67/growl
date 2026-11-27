@@ -2,6 +2,12 @@
 /app/src-tauri/target/
 **/node_modules
 app/dist
+contracts/ton/build/
+contracts/evm/out/
+contracts/evm/cache/
+**/.env
+**/.env.*
+!**/.env.example
 growl-data/
 *.part
 .DS_Store

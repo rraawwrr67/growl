@@ -7,7 +7,8 @@
 use serde::{Deserialize, Serialize};
 
 use growl_core::Manifest;
-use growl_econ::Receipt;
+use growl_econ::{Receipt, TransferAttestation};
+use growl_payments::PaymentNetwork;
 
 /// libp2p protocol name for manifest/chunk exchange.
 pub const PROTOCOL_NAME: &str = "/growl/exchange/1";
@@ -20,6 +21,13 @@ pub enum GrowlRequest {
     GetChunk { root_hash: String, index: u64 },
     /// Deliver a signed receipt for a previously received chunk.
     SubmitReceipt { receipt: Receipt },
+    /// Ask the seeder to bind a verified receipt to a purchase and payout account.
+    /// This separate variant keeps ordinary Receipt/Ack peers compatible.
+    SubmitTransferReceipt {
+        receipt: Receipt,
+        purchase_id: String,
+        network: PaymentNetwork,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,6 +37,12 @@ pub enum GrowlResponse {
     Chunk { index: u64, data_hex: String },
     /// Receipt accepted (or rejected — the seeder simply drops invalid ones).
     Ack,
+    /// Seeder-signed stage of a purchase-bound transfer attestation.
+    TransferAttestation { attestation: TransferAttestation },
+    /// A monetary receipt was invalid or the seeder has no payout account.
+    TransferRejected { reason: String },
     /// The peer does not have this content (or this chunk).
     NotFound,
+    /// The sender exceeded the per-peer request budget and should back off.
+    RateLimited,
 }

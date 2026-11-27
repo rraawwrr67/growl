@@ -18,9 +18,11 @@
 //! receipt-confirmed bytes. Integer remainders stay in the pool, so the
 //! total payout can never exceed the budget.
 
+mod attestation;
 mod rewards;
 mod reputation;
 
+pub use attestation::TransferAttestation;
 pub use reputation::{
     prioritize_candidates, score_reputation, ReputationMetrics, ReputationPolicy, ReputationScore,
 };
@@ -41,8 +43,17 @@ pub enum EconError {
     #[error("signature verification failed")]
     BadSignature,
 
-    #[error("signer public key does not match claimed downloader peer id")]
+    #[error("signer public key does not match the claimed peer id")]
     PeerMismatch,
+
+    #[error("attestation has no buyer countersignature")]
+    MissingBuyerSignature,
+
+    #[error("attestation purchase id must contain 32 bytes of hex")]
+    InvalidPurchase,
+
+    #[error("seeder payout account is empty")]
+    InvalidPayoutAccount,
 
     #[error("serialization error: {0}")]
     Serde(String),

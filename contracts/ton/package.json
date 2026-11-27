@@ -1,0 +1,11 @@
+{
+  "name": "growl-ton-payments",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node compile.mjs"
+  },
+  "devDependencies": {
+    "@ton-community/func-js": "0.11.0"
+  }
+}
