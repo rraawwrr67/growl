@@ -25,7 +25,8 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
 
 use growl_core::Manifest;
-use growl_econ::Receipt;
+use growl_econ::{Receipt, TransferAttestation};
+use growl_payments::PaymentNetwork;
 use growl_store::econ::ReceiptDirection;
 use growl_store::Store;
 
@@ -33,6 +34,24 @@ use crate::protocol::{GrowlRequest, GrowlResponse, PROTOCOL_NAME};
 
 /// Shared handle to the local store (rusqlite Connection is Send, not Sync).
 pub type SharedStore = Arc<Mutex<Store>>;
+type SharedSeederAccounts = Arc<Mutex<SeederAccounts>>;
+
+/// Verified wallet addresses this node may sign as payout destinations.
+/// Empty accounts disable monetary attestations without affecting ordinary receipts.
+#[derive(Debug, Clone, Default)]
+pub struct SeederAccounts {
+    pub evm: Option<String>,
+    pub ton: Option<String>,
+}
+
+impl SeederAccounts {
+    fn get(&self, network: PaymentNetwork) -> Option<String> {
+        match network {
+            PaymentNetwork::Evm => self.evm.clone(),
+            PaymentNetwork::Ton => self.ton.clone(),
+        }
+    }
+}
 
 /// How often we retry provider announcements that failed because the
 /// routing table was empty (e.g. node started before any peer was known).
@@ -105,6 +124,13 @@ enum Command {
         peer: PeerId,
         receipt: Receipt,
     },
+    SubmitTransferReceipt {
+        peer: PeerId,
+        receipt: Receipt,
+        purchase_id: String,
+        network: PaymentNetwork,
+        reply: oneshot::Sender<Result<TransferAttestation, String>>,
+    },
     ConnectedPeers {
         reply: oneshot::Sender<Vec<PeerId>>,
     },
@@ -123,6 +149,7 @@ enum PendingKind {
     Chunk(oneshot::Sender<Result<Option<Vec<u8>>, String>>),
     /// Fire-and-forget receipt delivery.
     Receipt,
+    TransferReceipt(oneshot::Sender<Result<TransferAttestation, String>>),
 }
 
 struct ProviderSearch {
@@ -139,6 +166,7 @@ pub struct Node {
     identity: libp2p::identity::Keypair,
     cmd_tx: mpsc::Sender<Command>,
     event_tx: tokio::sync::broadcast::Sender<NodeEvent>,
+    seeder_accounts: SharedSeederAccounts,
     task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
 
@@ -263,10 +291,13 @@ impl Node {
         let peer_id = *swarm.local_peer_id();
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
         let (event_tx, _) = tokio::sync::broadcast::channel(256);
+        let seeder_accounts = SharedSeederAccounts::default();
 
         let task = tokio::spawn(event_loop(
             swarm,
             store,
+            identity.clone(),
+            seeder_accounts.clone(),
             cmd_rx,
             event_tx.clone(),
             pending_relays,
@@ -277,6 +308,7 @@ impl Node {
             identity,
             cmd_tx,
             event_tx,
+            seeder_accounts,
             task: Arc::new(Mutex::new(Some(task))),
         })
     }
@@ -284,6 +316,11 @@ impl Node {
     /// The node's persistent identity (used to sign receipts).
     pub fn identity(&self) -> &libp2p::identity::Keypair {
         &self.identity
+    }
+
+    /// Replace payout accounts after wallet login, linking or logout.
+    pub fn set_seeder_accounts(&self, accounts: SeederAccounts) {
+        *self.seeder_accounts.lock().unwrap() = accounts;
     }
 
     /// Subscribe to node events (new listen addresses, peer discovery).
@@ -357,6 +394,28 @@ impl Node {
             .cmd_tx
             .send(Command::SubmitReceipt { peer, receipt })
             .await;
+    }
+
+    /// Request the seeder-signed stage of a purchase-bound attestation.
+    pub async fn submit_transfer_receipt(
+        &self,
+        peer: PeerId,
+        receipt: Receipt,
+        purchase_id: String,
+        network: PaymentNetwork,
+    ) -> Result<TransferAttestation, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::SubmitTransferReceipt {
+                peer,
+                receipt,
+                purchase_id,
+                network,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| "node is down".to_string())?;
+        rx.await.map_err(|_| "node is down".to_string())?
     }
 
     /// Announce in the DHT that we provide `root_hash`.
@@ -496,6 +555,8 @@ impl RequestRateLimiter {
 async fn event_loop(
     mut swarm: Swarm<GrowlBehaviour>,
     store: SharedStore,
+    identity: libp2p::identity::Keypair,
+    seeder_accounts: SharedSeederAccounts,
     mut cmd_rx: mpsc::Receiver<Command>,
     event_tx: tokio::sync::broadcast::Sender<NodeEvent>,
     mut pending_relays: HashMap<PeerId, Multiaddr>,
@@ -547,6 +608,17 @@ async fn event_loop(
                             .exchange
                             .send_request(&peer, GrowlRequest::SubmitReceipt { receipt });
                         pending.insert(id, PendingKind::Receipt);
+                    }
+                    Command::SubmitTransferReceipt { peer, receipt, purchase_id, network, reply } => {
+                        if pending.len() >= MAX_PENDING_OUTBOUND_REQUESTS {
+                            let _ = reply.send(Err("too many pending outbound requests".to_string()));
+                            continue;
+                        }
+                        let id = swarm.behaviour_mut().exchange.send_request(
+                            &peer,
+                            GrowlRequest::SubmitTransferReceipt { receipt, purchase_id, network },
+                        );
+                        pending.insert(id, PendingKind::TransferReceipt(reply));
                     }
                     Command::ConnectedPeers { reply } => {
                         let _ = reply.send(peers.iter().copied().collect());
@@ -764,7 +836,14 @@ async fn event_loop(
                         request_response::Message::Request { request, channel, .. } => {
                             let decision = request_limits.check(peer);
                             let response = if decision == RequestDecision::Allowed {
-                                serve_request(&store, swarm.local_peer_id(), &peer, request)
+                                serve_request(
+                                    &store,
+                                    &identity,
+                                    swarm.local_peer_id(),
+                                    &peer,
+                                    &seeder_accounts,
+                                    request,
+                                )
                             } else {
                                 GrowlResponse::RateLimited
                             };
@@ -794,6 +873,7 @@ async fn event_loop(
                                 PendingKind::Receipt => {
                                     debug!("receipt delivery failed: {msg}");
                                 }
+                                PendingKind::TransferReceipt(tx) => { let _ = tx.send(Err(msg)); }
                             }
                         }
                     }
@@ -838,8 +918,10 @@ fn announce(
 /// Answer an inbound request from the local store.
 fn serve_request(
     store: &SharedStore,
+    identity: &libp2p::identity::Keypair,
     local_peer: &PeerId,
     peer: &PeerId,
+    seeder_accounts: &SharedSeederAccounts,
     request: GrowlRequest,
 ) -> GrowlResponse {
     match request {
@@ -872,72 +954,80 @@ fn serve_request(
             }
         }
         GrowlRequest::SubmitReceipt { receipt } => {
-            handle_receipt(store, local_peer, peer, receipt);
+            if let Err(error) = handle_receipt(store, local_peer, peer, &receipt) {
+                warn!("receipt from {peer}: {error}, dropped");
+            }
             GrowlResponse::Ack
+        }
+        GrowlRequest::SubmitTransferReceipt { receipt, purchase_id, network } => {
+            if let Err(reason) = handle_receipt(store, local_peer, peer, &receipt) {
+                return GrowlResponse::TransferRejected { reason };
+            }
+            let account = seeder_accounts.lock().unwrap().get(network);
+            let Some(account) = account else {
+                return GrowlResponse::TransferRejected {
+                    reason: format!("seeder has no verified {} payout account", network.as_str()),
+                };
+            };
+            match TransferAttestation::co_sign(purchase_id, receipt, account, identity) {
+                Ok(attestation) => GrowlResponse::TransferAttestation { attestation },
+                Err(error) => GrowlResponse::TransferRejected { reason: error.to_string() },
+            }
         }
     }
 }
 
 /// Validate and reward an inbound receipt.
 ///
-/// Checks the Ed25519 signature, both peer bindings, timestamp window, chunk
-/// hash and exact chunk length before any local statistics are changed.
-fn handle_receipt(store: &SharedStore, local_peer: &PeerId, peer: &PeerId, receipt: Receipt) {
-    if receipt.verify().is_err() {
-        warn!("receipt from {peer}: bad signature, dropped");
-        return;
-    }
+/// Checks the signature, both peer bindings, timestamp window, chunk hash and
+/// exact chunk length before any local statistics or monetary signatures change.
+fn handle_receipt(
+    store: &SharedStore,
+    local_peer: &PeerId,
+    peer: &PeerId,
+    receipt: &Receipt,
+) -> Result<(), String> {
+    receipt.verify().map_err(|_| "bad signature".to_string())?;
     if receipt.downloader_peer != peer.to_string() {
-        warn!("receipt from {peer}: claims another downloader, dropped");
-        return;
+        return Err("claims another downloader".into());
     }
     if receipt.seeder_peer != local_peer.to_string() {
-        warn!("receipt from {peer}: rewards another seeder, dropped");
-        return;
+        return Err("rewards another seeder".into());
     }
     if receipt.seeder_peer == receipt.downloader_peer {
-        warn!("receipt from {peer}: self-transfer, dropped");
-        return;
+        return Err("self-transfer".into());
     }
     if !growl_econ::receipt_timestamp_is_valid(receipt.timestamp_ms, growl_econ::now_ms()) {
-        warn!("receipt from {peer}: timestamp outside accepted window, dropped");
-        return;
+        return Err("timestamp outside accepted window".into());
     }
 
     let store = store.lock().unwrap();
-    let Ok(entry) = store.get_file(&receipt.root_hash) else {
-        debug!("receipt from {peer}: unknown content, dropped");
-        return;
-    };
-    let Ok(manifest) = Manifest::from_json(&entry.manifest_json) else {
-        return;
-    };
-    let expected = manifest
-        .chunk_hashes
-        .get(receipt.chunk_index as usize);
+    let entry = store.get_file(&receipt.root_hash).map_err(|_| "unknown content".to_string())?;
+    let manifest = Manifest::from_json(&entry.manifest_json).map_err(|_| "invalid local manifest".to_string())?;
+    let expected = manifest.chunk_hashes.get(receipt.chunk_index as usize);
     if expected != Some(&receipt.chunk_hash) {
-        warn!("receipt from {peer}: chunk hash mismatch, dropped");
-        return;
+        return Err("chunk hash mismatch".into());
     }
     if manifest.chunk_len(receipt.chunk_index) != Some(receipt.bytes) {
-        warn!("receipt from {peer}: chunk length mismatch, dropped");
-        return;
+        return Err("chunk length mismatch".into());
     }
 
-    match store.record_receipt_with_reward(&receipt, ReceiptDirection::Received) {
-        Ok(outcome) if outcome.duplicate => {
-            debug!("duplicate receipt from {peer}, ignored")
-        }
-        Ok(outcome) => debug!(
+    let outcome = store
+        .record_receipt_with_reward(receipt, ReceiptDirection::Received)
+        .map_err(|error| format!("failed to store receipt reward: {error}"))?;
+    if outcome.duplicate {
+        debug!("duplicate receipt from {peer}, ignored");
+    } else {
+        debug!(
             "receipt recorded: chunk {} of {} from {}; +{} bonus, +{} reputation",
             receipt.chunk_index,
             &receipt.root_hash[..8.min(receipt.root_hash.len())],
             peer,
             outcome.reward.bonus,
             outcome.reward.reputation
-        ),
-        Err(e) => warn!("failed to store receipt reward: {e}"),
+        );
     }
+    Ok(())
 }
 
 fn observe_peer(store: &SharedStore, peer: &PeerId, online: bool) {
@@ -974,6 +1064,15 @@ fn deliver_response(kind: PendingKind, response: GrowlResponse) {
             let _ = tx.send(Ok(None));
         }
         (PendingKind::Receipt, _) => {}
+        (PendingKind::TransferReceipt(tx), GrowlResponse::TransferAttestation { attestation }) => {
+            let _ = tx.send(Ok(attestation));
+        }
+        (PendingKind::TransferReceipt(tx), GrowlResponse::TransferRejected { reason }) => {
+            let _ = tx.send(Err(reason));
+        }
+        (PendingKind::TransferReceipt(tx), _) => {
+            let _ = tx.send(Err("peer returned an invalid transfer response".into()));
+        }
     }
 }
 
@@ -1045,5 +1144,90 @@ mod tests {
         let address: Multiaddr = "/ip4/203.0.113.10/tcp/4001/p2p-circuit".parse().unwrap();
         assert!(is_relayed(&address));
         assert!(!is_relayed(&"/ip4/203.0.113.10/tcp/4001".parse().unwrap()));
+    }
+
+    #[test]
+    fn seeder_co_signs_only_valid_receipts_with_its_own_account() {
+        let buyer = libp2p::identity::Keypair::generate_ed25519();
+        let seeder = libp2p::identity::Keypair::generate_ed25519();
+        let buyer_peer = buyer.public().to_peer_id();
+        let seeder_peer = seeder.public().to_peer_id();
+        let path = std::env::temp_dir().join(format!(
+            "growl-p2p-attestation-{}-{}",
+            std::process::id(),
+            growl_econ::now_ms()
+        ));
+        std::fs::write(&path, b"test-chunk").unwrap();
+        let manifest = Manifest::from_file_with_chunk_size(&path, 1024).unwrap();
+        let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        store
+            .lock()
+            .unwrap()
+            .upsert_file(&manifest, growl_store::FileRole::Seeding, &path)
+            .unwrap();
+        let receipt = Receipt::sign(
+            growl_econ::ReceiptDraft {
+                root_hash: manifest.root_hash.clone(),
+                chunk_index: 0,
+                chunk_hash: manifest.chunk_hashes[0].clone(),
+                bytes: manifest.size,
+                seeder_peer: seeder_peer.to_string(),
+                timestamp_ms: growl_econ::now_ms(),
+            },
+            &buyer,
+        )
+        .unwrap();
+        let accounts = SharedSeederAccounts::default();
+        let request = || GrowlRequest::SubmitTransferReceipt {
+            receipt: receipt.clone(),
+            purchase_id: "01".repeat(32),
+            network: PaymentNetwork::Evm,
+        };
+
+        let missing_account = serve_request(
+            &store,
+            &seeder,
+            &seeder_peer,
+            &buyer_peer,
+            &accounts,
+            request(),
+        );
+        assert!(matches!(missing_account, GrowlResponse::TransferRejected { .. }));
+
+        let account = format!("0x{}", "88".repeat(20));
+        accounts.lock().unwrap().evm = Some(account.clone());
+        let response = serve_request(
+            &store,
+            &seeder,
+            &seeder_peer,
+            &buyer_peer,
+            &accounts,
+            request(),
+        );
+        match response {
+            GrowlResponse::TransferAttestation { mut attestation } => {
+                assert_eq!(attestation.seeder_account, account);
+                attestation.countersign(&buyer).unwrap();
+                attestation.verify().unwrap();
+            }
+            other => panic!("expected attestation, got {other:?}"),
+        }
+
+        let mut invalid = receipt.clone();
+        invalid.chunk_hash = "00".repeat(32);
+        let rejected = serve_request(
+            &store,
+            &seeder,
+            &seeder_peer,
+            &buyer_peer,
+            &accounts,
+            GrowlRequest::SubmitTransferReceipt {
+                receipt: invalid,
+                purchase_id: "01".repeat(32),
+                network: PaymentNetwork::Evm,
+            },
+        );
+        assert!(matches!(rejected, GrowlResponse::TransferRejected { .. }));
+        std::fs::remove_file(path).unwrap();
     }
 }

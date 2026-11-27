@@ -165,6 +165,21 @@ export default function AuthView({ onAuthenticated }: { onAuthenticated: (outcom
     setBusy(true);
     setError(null);
     try {
+      if (!("__TAURI_INTERNALS__" in window)) {
+        const now = Date.now();
+        onAuthenticated({
+          token: "demo-browser", expiresAtMs: now + 3600_000, linkedExistingProfile: false,
+          profile: {
+            id: "demo-profile", createdAtMs: now, settings: {},
+            wallets: [
+              { network: "evm", chainId: 8453, address: `0x${"11".repeat(20)}`, createdAtMs: now, lastVerifiedMs: now },
+              { network: "evm", chainId: 8453, address: `0x${"12".repeat(20)}`, createdAtMs: now, lastVerifiedMs: now },
+              { network: "ton", chainId: -239, address: `0:${"22".repeat(32)}`, createdAtMs: now, lastVerifiedMs: now },
+            ],
+          },
+        });
+        return;
+      }
       const { connectEvm, connectTon } = await import("./walletAuth");
       const outcome = selectedWallet === "ethereum"
         ? await connectEvm()
@@ -224,7 +239,9 @@ export default function AuthView({ onAuthenticated }: { onAuthenticated: (outcom
             {busy ? "Ожидаем подпись…" : `Подключить ${selectedName ?? "кошелёк"}`}
           </button>
           <p className="wallet-feedback" aria-live="polite">
-            {error ?? "Вход — только подпись сообщения. Без транзакции, комиссии и разрешения на списание."}
+            {error ?? ("__TAURI_INTERNALS__" in window
+              ? "Вход — только подпись сообщения. Без транзакции, комиссии и разрешения на списание."
+              : "Браузерный предпросмотр: демо-профиль, без реального кошелька и транзакций.")}
           </p>
           {error && <span className="sr-only" role="alert">{error}</span>}
 

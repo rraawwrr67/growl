@@ -55,7 +55,7 @@ function ensureDesktop() {
   }
 }
 
-async function getEvmProvider(): Promise<EthereumProvider> {
+export async function getEvmProvider(): Promise<EthereumProvider> {
   if (evmProvider) return evmProvider;
   if (!PROJECT_ID) {
     throw new Error("Не задан VITE_WALLETCONNECT_PROJECT_ID. Добавьте публичный Project ID в app/.env.");
@@ -64,7 +64,10 @@ async function getEvmProvider(): Promise<EthereumProvider> {
     projectId: PROJECT_ID,
     chains: [mainnet.id],
     optionalChains: CHAINS.slice(1).map((chain) => chain.id),
-    methods: ["personal_sign", "eth_accounts", "eth_requestAccounts", "eth_chainId"],
+    methods: [
+      "personal_sign", "eth_accounts", "eth_requestAccounts", "eth_chainId",
+      "eth_sendTransaction", "eth_call", "eth_getTransactionReceipt", "wallet_switchEthereumChain",
+    ],
     events: ["accountsChanged", "chainChanged"],
     showQrModal: true,
     metadata: {
@@ -105,7 +108,7 @@ export async function connectEvm(token?: string): Promise<AuthOutcome> {
   });
 }
 
-async function getTonUi(): Promise<TonConnectUI> {
+export async function getTonUi(): Promise<TonConnectUI> {
   if (tonUi) return tonUi;
   if (!TON_MANIFEST_URL) {
     throw new Error("Не задан VITE_TON_MANIFEST_URL. Добавьте публичный URL tonconnect-manifest.json в app/.env.");

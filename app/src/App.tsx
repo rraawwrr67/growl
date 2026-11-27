@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownUp,
   BookOpen,
@@ -7,6 +7,7 @@ import {
   ChevronRight,
   CircleUserRound,
   Coins,
+  CreditCard,
   Copy,
   Download,
   FileBox,
@@ -30,7 +31,10 @@ import {
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import AuthView from "./AuthView";
+import WalletBalances from "./ChainBalancePanel";
 import type { AuthOutcome, Web3Profile, WalletNetwork } from "./walletAuth";
+
+const PaymentsView = lazy(() => import("./PaymentsView"));
 
 interface FileInfo {
   rootHash: string;
@@ -51,6 +55,8 @@ interface CompletionEvent {
   path: string;
   bytesReused: number;
   bytesFetched: number;
+  web3Confirmations: number;
+  web3ConfirmationFailures: number;
 }
 
 interface SeederProfile {
@@ -87,13 +93,14 @@ interface LeaderboardEntry {
   isNewcomer: boolean;
 }
 
-type View = "home" | "library" | "transfers" | "profile" | "rating";
+type View = "home" | "library" | "payments" | "transfers" | "profile" | "rating";
 type FileFilter = "all" | "seeding" | "downloading";
 
 interface Backend {
   listFiles(): Promise<FileInfo[]>;
   publishWithDialog(): Promise<FileInfo | null>;
   download(rootHash: string): Promise<void>;
+  downloadPurchased(rootHash: string, token: string, purchaseId: string): Promise<void>;
   getPeers(): Promise<string[]>;
   getBalances(): Promise<[string, number][]>;
   getSeederProfile(): Promise<SeederProfile>;
@@ -119,6 +126,9 @@ async function tauriBackend(): Promise<Backend> {
       return invoke<FileInfo>("publish_file", { path });
     },
     download: (rootHash) => invoke<void>("download_file", { rootHash }),
+    downloadPurchased: (rootHash, token, purchaseId) => invoke<void>("download_purchased_file", {
+      rootHash, token, purchaseId,
+    }),
     getPeers: () => invoke<string[]>("get_peers"),
     getBalances: () => invoke<[string, number][]>("get_balances"),
     getSeederProfile: () => invoke<SeederProfile>("get_seeder_profile"),
@@ -266,6 +276,7 @@ function mockBackend(): Backend {
         });
       }
     },
+    downloadPurchased: async () => {},
     getPeers: async () => MOCK_PEERS,
     getBalances: async () => [["12D3KooW…mock", mockBalance]],
     getSeederProfile: async () => MOCK_PROFILE,
@@ -283,6 +294,7 @@ function mockBackend(): Backend {
 const NAV_ITEMS: { id: View; label: string; icon: LucideIcon }[] = [
   { id: "home", label: "Главная", icon: House },
   { id: "library", label: "Библиотека", icon: BookOpen },
+  { id: "payments", label: "Покупки", icon: CreditCard },
   { id: "transfers", label: "Передачи", icon: ArrowDownUp },
   { id: "profile", label: "Профиль", icon: CircleUserRound },
   { id: "rating", label: "Рейтинг", icon: Trophy },
@@ -696,16 +708,20 @@ function ProfileView({
   walletProfile,
   balances,
   linking,
+  demo,
   onFaucet,
   onLinkWallet,
+  onOpenPayments,
   onLogout,
 }: {
   profile: SeederProfile | null;
   walletProfile: Web3Profile;
   balances: [string, number][];
   linking: WalletNetwork | null;
+  demo: boolean;
   onFaucet: () => void;
   onLinkWallet: (network: WalletNetwork) => void;
+  onOpenPayments: () => void;
   onLogout: () => void;
 }) {
   return (
@@ -750,16 +766,20 @@ function ProfileView({
       )}
       <section className="wallet-section web3-profile-section">
         <div className="section-heading">
-          <div><h2>Web3-идентичность</h2><p>Каждый адрес подтверждён отдельной подписью</p></div>
+          <div><h2>Единая Web3-идентичность</h2><p>Один профиль · адресов: {walletProfile.wallets.length} · {demo ? "локальные демо-данные без подписей" : "отдельная подпись для каждого"}</p></div>
           <button type="button" className="text-button" onClick={onLogout}>Выйти</button>
+        </div>
+        <div className="profile-identity-meta">
+          <span>Профиль <b title={walletProfile.id}>{shortPeer(walletProfile.id, 8, 6)}</b></span>
+          <button type="button" className="text-button" onClick={onOpenPayments}>Покупки и лицензии <ChevronRight size={14} /></button>
         </div>
         <ul className="linked-wallet-list">
           {walletProfile.wallets.map((wallet) => (
             <li key={`${wallet.network}:${wallet.address}`}>
               <span className="linked-wallet-icon"><Wallet size={17} /></span>
-              <div><strong>{wallet.network === "evm" ? "EVM" : "TON"}</strong><span title={wallet.address}>{shortPeer(wallet.address, 14, 10)}</span></div>
-              <small>{wallet.network === "evm" ? `Chain ${wallet.chainId}` : wallet.chainId === -239 ? "Mainnet" : "Testnet"}</small>
-              <Check size={16} aria-label="Подтверждено" />
+              <div><strong>{wallet.network === "evm" ? "EVM · доступен для Base" : "TON"}</strong><span title={wallet.address}>{shortPeer(wallet.address, 14, 10)}</span></div>
+              <small>{wallet.network === "evm" ? `Подпись · chain ${wallet.chainId}` : wallet.chainId === -239 ? "Mainnet" : "Testnet"}</small>
+              <Check size={16} aria-label={demo ? "Демо-адрес" : "Владение подтверждено"} />
             </li>
           ))}
         </ul>
@@ -767,8 +787,9 @@ function ProfileView({
           <button type="button" className="secondary-button" disabled={linking !== null} onClick={() => onLinkWallet("evm")}><Plus size={15} /> {linking === "evm" ? "Ожидаем подпись…" : "Добавить EVM"}</button>
           <button type="button" className="secondary-button" disabled={linking !== null} onClick={() => onLinkWallet("ton")}><Plus size={15} /> {linking === "ton" ? "Ожидаем подпись…" : "Добавить TON"}</button>
         </div>
-        <p className="wallet-security-note"><ShieldCheck size={15} /> Подключение не даёт Growl разрешения перемещать средства.</p>
+        <p className="wallet-security-note"><ShieldCheck size={15} /> Авторизация не равна оплате: сеть и адрес плательщика выбираются отдельно при создании счёта.</p>
       </section>
+      <WalletBalances profile={walletProfile} demo={demo} />
       <section className="reward-rules">
         <div><Coins size={20} /><strong>1 бонус</strong><span>за 1 МиБ полезной передачи</span></div>
         <div><Medal size={20} /><strong>1 очко</strong><span>за 16 МиБ подтверждённых данных</span></div>
@@ -933,7 +954,10 @@ function GrowlApp({
       backendRef.current = backend;
       backend.onProgress(() => void refresh());
       backend.onDownloadComplete((event) => {
-        setNotice(`Скачано: ${event.path.split("/").pop()} · по сети ${formatSize(event.bytesFetched)}`);
+        const settlement = event.web3Confirmations + event.web3ConfirmationFailures > 0
+          ? ` · подтверждений ${event.web3Confirmations}, ошибок ${event.web3ConfirmationFailures}`
+          : "";
+        setNotice(`Скачано: ${event.path.split("/").pop()} · по сети ${formatSize(event.bytesFetched)}${settlement}`);
         void refresh();
       });
       backend.onPeerChange(() => void refresh());
@@ -990,6 +1014,22 @@ function GrowlApp({
     }
   };
 
+  const startPurchasedDownload = async (rootHash: string, purchaseId: string) => {
+    const backend = backendRef.current;
+    if (!backend || !authToken) {
+      setNotice("Войдите с подтверждённым кошельком перед скачиванием покупки.");
+      return;
+    }
+    try {
+      await backend.downloadPurchased(rootHash, authToken, purchaseId);
+      setNotice("Передача началась. Подтверждения сидеров будут автоматически добавлены в очередь выплат.");
+      setActiveView("transfers");
+      await refresh();
+    } catch (error) {
+      setNotice(`Ошибка скачивания покупки: ${String(error)}`);
+    }
+  };
+
   const copyHash = async (rootHash: string) => {
     try {
       await navigator.clipboard.writeText(rootHash);
@@ -1015,6 +1055,20 @@ function GrowlApp({
     if (linking) return;
     setLinking(network);
     try {
+      if (!isTauri) {
+        const bytes = crypto.getRandomValues(new Uint8Array(network === "evm" ? 20 : 32));
+        const address = `${network === "evm" ? "0x" : "0:"}${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
+        const now = Date.now();
+        onWalletProfile({
+          ...walletProfile,
+          wallets: [...walletProfile.wallets, {
+            network, address, chainId: network === "evm" ? 8453 : -239,
+            createdAtMs: now, lastVerifiedMs: now,
+          }],
+        });
+        setNotice("Демо-адрес добавлен локально. Подпись и блокчейн-проверка не выполнялись.");
+        return;
+      }
       const { connectEvm, connectTon } = await import("./walletAuth");
       const outcome = network === "evm"
         ? await connectEvm(authToken)
@@ -1065,8 +1119,9 @@ function GrowlApp({
             )}
             {activeView === "home" && <HomeView files={files} peers={peerList} profile={profile} onNavigate={setActiveView} onDownload={startDownload} onCopy={copyHash} />}
             {activeView === "library" && <LibraryView files={filteredFiles} filter={filter} onFilter={setFilter} downloadHash={downloadHash} onDownloadHash={setDownloadHash} onDownload={startDownload} onCopy={copyHash} />}
+            {activeView === "payments" && <Suspense fallback={<div className="empty-state"><Wallet size={26} /><h3>Загружаем платёжный модуль…</h3></div>}><PaymentsView authToken={authToken} walletProfile={walletProfile} files={files} demo={!isTauri} onNotice={setNotice} onDownload={(rootHash, purchaseId) => void startPurchasedDownload(rootHash, purchaseId)} /></Suspense>}
             {activeView === "transfers" && <TransfersView files={files} downloadHash={downloadHash} onDownloadHash={setDownloadHash} onDownload={startDownload} onCopy={copyHash} />}
-            {activeView === "profile" && <ProfileView profile={profile} walletProfile={walletProfile} balances={balances} linking={linking} onFaucet={mintFaucet} onLinkWallet={(network) => void linkWallet(network)} onLogout={onLogout} />}
+            {activeView === "profile" && <ProfileView profile={profile} walletProfile={walletProfile} balances={balances} linking={linking} demo={!isTauri} onFaucet={mintFaucet} onLinkWallet={(network) => void linkWallet(network)} onOpenPayments={() => setActiveView("payments")} onLogout={onLogout} />}
             {activeView === "rating" && <RatingView leaderboard={leaderboard} profile={profile} />}
           </main>
           {activeView !== "home" && <RightRail peers={peerList} files={files} profile={profile} onProfile={() => setActiveView("profile")} />}
@@ -1111,13 +1166,13 @@ export default function App() {
   }, [token, walletProfile]);
 
   const authenticated = (outcome: AuthOutcome) => {
-    localStorage.setItem(AUTH_TOKEN_KEY, outcome.token);
+    if (isTauri) localStorage.setItem(AUTH_TOKEN_KEY, outcome.token);
     setToken(outcome.token);
     setWalletProfile(outcome.profile);
   };
 
   const logout = () => {
-    if (token) {
+    if (token && isTauri) {
       void import("./walletAuth")
         .then(({ logoutAuth }) => logoutAuth(token))
         .catch(() => undefined);

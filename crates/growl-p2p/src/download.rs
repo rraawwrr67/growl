@@ -3,17 +3,30 @@
 //! state after a restart.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::stream::{FuturesUnordered, StreamExt};
 use tracing::{debug, info, warn};
 
-use growl_core::{chunker::verify_chunk, hash_from_hex, Manifest};
-use growl_econ::{prioritize_candidates, ReputationPolicy};
+use growl_core::{chunker::verify_chunk, hash_from_hex, merkle::build_proof, Manifest};
+use growl_econ::{prioritize_candidates, Receipt, ReputationPolicy, TransferAttestation};
+use growl_payments::{PaymentNetwork, PaymentStatus, PaymentStore};
 use growl_store::reputation::TransferFailure;
 use growl_store::FileRole;
 
 use crate::node::{Node, SharedStore};
+
+pub type SharedPaymentStore = Arc<Mutex<PaymentStore>>;
+
+/// Purchase context for automatic dual-signed transfer settlement.
+#[derive(Clone)]
+pub struct Web3Download {
+    pub payments: SharedPaymentStore,
+    pub profile_id: String,
+    pub purchase_id: String,
+    pub network: PaymentNetwork,
+}
 
 /// Max chunk requests in flight at once across all peers.
 const MAX_INFLIGHT: usize = 16;
@@ -36,6 +49,10 @@ pub struct DownloadSummary {
     pub bytes_reused: u64,
     /// Bytes actually downloaded from peers.
     pub bytes_fetched: u64,
+    /// Monetary attestations durably queued after both parties signed.
+    pub web3_confirmations: u64,
+    /// Transfers whose monetary attestation failed; file data remains valid.
+    pub web3_confirmation_failures: u64,
 }
 
 /// Download the file identified by `root_hash` from the swarm.
@@ -53,8 +70,30 @@ pub async fn download_file(
     store: &SharedStore,
     root_hash: &str,
     output: &Path,
+    on_progress: impl FnMut(DownloadProgress),
+) -> anyhow::Result<DownloadSummary> {
+    download_file_with_web3(node, store, root_hash, output, None, on_progress).await
+}
+
+/// Download with an optional confirmed purchase and automatic settlement queueing.
+pub async fn download_file_with_web3(
+    node: &Node,
+    store: &SharedStore,
+    root_hash: &str,
+    output: &Path,
+    web3: Option<Web3Download>,
     mut on_progress: impl FnMut(DownloadProgress),
 ) -> anyhow::Result<DownloadSummary> {
+    if let Some(context) = &web3 {
+        let purchase = {
+            let payments = context.payments.lock().map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            payments.get_purchase(&context.purchase_id, &context.profile_id)
+        }?;
+        anyhow::ensure!(purchase.status == PaymentStatus::Confirmed, "purchase is not confirmed");
+        anyhow::ensure!(purchase.product_id == root_hash, "purchase belongs to another product");
+        anyhow::ensure!(purchase.network == context.network, "purchase network mismatch");
+    }
+
     // 1. Obtain the manifest (locally or from the swarm).
     let manifest = match load_local_manifest(store, root_hash) {
         Some(m) => m,
@@ -82,6 +121,8 @@ pub async fn download_file(
 
     // 4. Download loop until nothing is missing.
     let mut bytes_fetched: u64 = 0;
+    let mut web3_confirmations: u64 = 0;
+    let mut web3_confirmation_failures: u64 = 0;
     let mut rr_counter: usize = 0;
     loop {
         let missing = {
@@ -136,8 +177,23 @@ pub async fn download_file(
                                     warn!("failed to record transfer timing: {e}");
                                 }
                             }
-                            issue_receipt(node, store, &manifest, index, peer, data.len() as u64)
-                                .await;
+                            if let Some(queued) = issue_receipt(
+                                node,
+                                store,
+                                &manifest,
+                                index,
+                                peer,
+                                data.len() as u64,
+                                web3.as_ref(),
+                            )
+                            .await
+                            {
+                                if queued {
+                                    web3_confirmations += 1;
+                                } else {
+                                    web3_confirmation_failures += 1;
+                                }
+                            }
                             let (have, total) = {
                                 let store = store.lock().unwrap();
                                 store.mark_chunk_have(root_hash, index)?;
@@ -186,6 +242,8 @@ pub async fn download_file(
         path: output.to_path_buf(),
         bytes_reused,
         bytes_fetched,
+        web3_confirmations,
+        web3_confirmation_failures,
     })
 }
 
@@ -289,6 +347,7 @@ fn record_failure(store: &SharedStore, peer: libp2p::PeerId, failure: TransferFa
 }
 
 /// Sign and send a receipt for a verified chunk; keep a local copy.
+/// Web3 mode returns whether a dual-signed attestation reached the durable queue.
 async fn issue_receipt(
     node: &Node,
     store: &SharedStore,
@@ -296,7 +355,8 @@ async fn issue_receipt(
     index: u64,
     seeder: libp2p::PeerId,
     bytes: u64,
-) {
+    web3: Option<&Web3Download>,
+) -> Option<bool> {
     let draft = growl_econ::ReceiptDraft {
         root_hash: manifest.root_hash.clone(),
         chunk_index: index,
@@ -305,9 +365,12 @@ async fn issue_receipt(
         seeder_peer: seeder.to_string(),
         timestamp_ms: growl_econ::now_ms(),
     };
-    let Ok(receipt) = growl_econ::Receipt::sign(draft, node.identity()) else {
-        warn!("failed to sign receipt for chunk {index}");
-        return;
+    let receipt = match Receipt::sign(draft, node.identity()) {
+        Ok(receipt) => receipt,
+        Err(_) => {
+            warn!("failed to sign receipt for chunk {index}");
+            return web3.map(|_| false);
+        }
     };
     // Local copy updates the same observable seeder statistics as the
     // seeder's own copy. A retry remains idempotent in SQLite.
@@ -320,7 +383,77 @@ async fn issue_receipt(
             warn!("failed to record local seeder reward: {e}");
         }
     }
-    node.submit_receipt(seeder, receipt).await;
+    match web3 {
+        Some(context) => Some(settle_transfer(node, context, manifest, seeder, receipt).await),
+        None => {
+            node.submit_receipt(seeder, receipt).await;
+            None
+        }
+    }
+}
+
+async fn settle_transfer(
+    node: &Node,
+    context: &Web3Download,
+    manifest: &Manifest,
+    seeder: libp2p::PeerId,
+    receipt: Receipt,
+) -> bool {
+    let result = async {
+        let attestation = node
+            .submit_transfer_receipt(
+                seeder,
+                receipt.clone(),
+                context.purchase_id.clone(),
+                context.network,
+            )
+            .await?;
+        countersign_and_record(context, manifest, attestation, &receipt, node.identity())
+    }
+    .await;
+    match result {
+        Ok(()) => {
+            debug!("Web3 transfer confirmation queued for chunk {}", receipt.chunk_index);
+            true
+        }
+        Err(error) => {
+            warn!("Web3 confirmation failed for chunk {}: {error}", receipt.chunk_index);
+            false
+        }
+    }
+}
+
+/// Bind the response to the exact request before adding the buyer's final signature.
+fn countersign_and_record(
+    context: &Web3Download,
+    manifest: &Manifest,
+    mut attestation: TransferAttestation,
+    expected_receipt: &Receipt,
+    downloader: &libp2p::identity::Keypair,
+) -> Result<(), String> {
+    if attestation.purchase_id != context.purchase_id.to_ascii_lowercase()
+        || attestation.receipt.signing_bytes() != expected_receipt.signing_bytes()
+    {
+        return Err("seeder response does not match the requested purchase or receipt".into());
+    }
+    attestation.countersign(downloader).map_err(|error| error.to_string())?;
+    let leaves = manifest
+        .chunk_hashes
+        .iter()
+        .map(|hash| hash_from_hex(hash).map_err(|error| error.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let proof = build_proof(&leaves, expected_receipt.chunk_index).map_err(|error| error.to_string())?;
+    let payments = context.payments.lock().map_err(|error| error.to_string())?;
+    payments
+        .record_transfer_confirmation(
+            &context.profile_id,
+            manifest,
+            &proof,
+            &attestation,
+            growl_econ::now_ms(),
+        )
+        .map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 fn load_local_manifest(store: &SharedStore, root_hash: &str) -> Option<Manifest> {
@@ -422,4 +555,147 @@ fn write_chunk(path: &Path, manifest: &Manifest, index: u64, data: &[u8]) -> any
     f.seek(SeekFrom::Start(offset))?;
     f.write_all(data)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use growl_auth::{Profile, WalletIdentity, WalletNetwork};
+    use growl_core::{merkle_root, sha256};
+    use growl_econ::{ReceiptDraft};
+    use growl_payments::{PaymentConfig, PaymentProduct, Verification};
+    use libp2p::identity::Keypair;
+
+    use super::*;
+
+    #[test]
+    fn countersign_binds_the_response_and_queues_each_chunk_once() {
+        let buyer = Keypair::generate_ed25519();
+        let seeder = Keypair::generate_ed25519();
+        let payments = Arc::new(Mutex::new(PaymentStore::open_in_memory().unwrap()));
+        let profile = Profile {
+            id: "profile-a".into(),
+            created_at_ms: 1,
+            settings: serde_json::json!({}),
+            wallets: vec![WalletIdentity {
+                network: WalletNetwork::Evm,
+                address: format!("0x{}", "11".repeat(20)),
+                chain_id: 8453,
+                created_at_ms: 1,
+                last_verified_ms: 1,
+            }],
+        };
+        let leaves: Vec<_> = (0..3u64).map(|index| sha256(&index.to_be_bytes())).collect();
+        let root = growl_core::hash_to_hex(&merkle_root(&leaves).unwrap());
+        let manifest = Manifest {
+            version: 1,
+            name: "product.bin".into(),
+            size: 12,
+            chunk_size: 4,
+            chunk_hashes: leaves.iter().map(growl_core::hash_to_hex).collect(),
+            root_hash: root.clone(),
+            algo: "fixed".into(),
+            product: None,
+            content_version: None,
+            chunk_lengths: vec![],
+        };
+        let config = PaymentConfig {
+            evm_payment_contract: Some(format!("0x{}", "33".repeat(20))),
+            evm_seller_address: Some(format!("0x{}", "55".repeat(20))),
+            ..PaymentConfig::default()
+        };
+        let product = PaymentProduct {
+            root_hash: root,
+            title: "Product".into(),
+            price_usd_micros: 100_000_000,
+        };
+        let purchase = {
+            let payments = payments.lock().unwrap();
+            let purchase = payments
+                .create_purchase(
+                    &profile, &product, PaymentNetwork::Evm, &profile.wallets[0].address, &config,
+                )
+                .unwrap();
+            payments
+                .bind_purchase_peer(&purchase.id, &profile.id, &buyer.public().to_peer_id().to_string())
+                .unwrap();
+            let transaction = format!("0x{}", "77".repeat(32));
+            payments.record_submission(&purchase.id, &profile.id, &transaction).unwrap();
+            payments
+                .apply_verification(
+                    &purchase.id,
+                    &profile.id,
+                    Verification::Confirmed {
+                        tx_hash: transaction,
+                        block_number: Some(100),
+                        confirmations: 5,
+                    },
+                )
+                .unwrap();
+            purchase
+        };
+        let context = Web3Download {
+            payments,
+            profile_id: profile.id,
+            purchase_id: purchase.id.clone(),
+            network: PaymentNetwork::Evm,
+        };
+        let receipt = |index| {
+            Receipt::sign(
+                ReceiptDraft {
+                    root_hash: manifest.root_hash.clone(),
+                    chunk_index: index,
+                    chunk_hash: manifest.chunk_hashes[index as usize].clone(),
+                    bytes: 4,
+                    seeder_peer: seeder.public().to_peer_id().to_string(),
+                    timestamp_ms: growl_econ::now_ms(),
+                },
+                &buyer,
+            )
+            .unwrap()
+        };
+        let expected_receipt = receipt(0);
+        let account = format!("0x{}", "88".repeat(20));
+        let mismatched = TransferAttestation::co_sign(
+            purchase.id.clone(),
+            receipt(1),
+            account.clone(),
+            &seeder,
+        )
+        .unwrap();
+        assert!(countersign_and_record(
+            &context,
+            &manifest,
+            mismatched,
+            &expected_receipt,
+            &buyer,
+        )
+        .is_err());
+
+        let attestation = TransferAttestation::co_sign(
+            purchase.id,
+            expected_receipt.clone(),
+            account,
+            &seeder,
+        )
+        .unwrap();
+        countersign_and_record(
+            &context,
+            &manifest,
+            attestation.clone(),
+            &expected_receipt,
+            &buyer,
+        )
+        .unwrap();
+        countersign_and_record(&context, &manifest, attestation, &expected_receipt, &buyer).unwrap();
+
+        let batch = context
+            .payments
+            .lock()
+            .unwrap()
+            .prepare_settlement_batch(PaymentNetwork::Evm, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.confirmation_count, 1);
+        assert_eq!(batch.items[0].chunk_hashes, vec![manifest.chunk_hashes[0].clone()]);
+    }
 }

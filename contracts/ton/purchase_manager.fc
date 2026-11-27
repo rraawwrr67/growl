@@ -1,0 +1,218 @@
+;; Growl PurchaseManager: registered terms, 90/10 split, receipts and dispute entrypoint.
+#include "stdlib.fc";
+
+const op::transfer_notification = 0x7362d09c;
+const op::transfer = 0x0f8a7ea5;
+const op::set_jetton_wallet = 0x47524f01;
+const op::set_purchase_managers = 0x47524f03;
+const op::product_terms = 0x47525003;
+const op::issue_license = 0x47524c01;
+const op::fund_purchase = 0x47524501;
+const op::confirm_transfer = 0x47524502;
+const op::confirm_transfer_batch = 0x47524f04;
+const op::record_transfer = 0x47524503;
+const op::open_dispute = 0x47524401;
+const op::forward_dispute = 0x47524402;
+
+(slice, slice, slice, slice, slice, slice, slice, cell, cell) load_data() inline {
+    slice data = get_data().begin_parse();
+    return (data~load_msg_addr(), data~load_msg_addr(), data~load_msg_addr(),
+        data~load_msg_addr(), data~load_msg_addr(), data~load_msg_addr(),
+        data~load_msg_addr(), data~load_dict(), data~load_dict());
+}
+
+() save_data(slice admin, slice jetton_wallet, slice registry, slice license_manager,
+        slice escrow, slice dispute_manager, slice verifier, cell products, cell purchases) impure inline {
+    set_data(begin_cell().store_slice(admin).store_slice(jetton_wallet).store_slice(registry)
+        .store_slice(license_manager).store_slice(escrow).store_slice(dispute_manager)
+        .store_slice(verifier).store_dict(products).store_dict(purchases).end_cell());
+}
+
+() send_message(slice destination, int value, cell body) impure inline {
+    cell message = begin_cell()
+        .store_uint(0x18, 6).store_slice(destination).store_coins(value)
+        .store_uint(0, 107).store_uint(1, 1).store_ref(body).end_cell();
+    send_raw_message(message, 0);
+}
+
+() send_jettons(slice jetton_wallet, slice destination, int amount, int query_id,
+        int forward_amount, cell forward_payload) impure inline {
+    builder body = begin_cell()
+        .store_uint(op::transfer, 32).store_uint(query_id, 64)
+        .store_coins(amount).store_slice(destination).store_slice(destination)
+        .store_uint(0, 1).store_coins(forward_amount);
+    if (forward_amount > 0) {
+        body = body.store_uint(1, 1).store_ref(forward_payload);
+    } else {
+        body = body.store_uint(0, 1);
+    }
+    send_message(jetton_wallet, 50000000, body.end_cell());
+}
+
+() recv_internal(int balance, int msg_value, cell in_msg_full, slice in_msg_body) impure {
+    if (in_msg_body.slice_empty?()) { return (); }
+    int op = in_msg_body~load_uint(32);
+    int query_id = in_msg_body~load_uint(64);
+    slice full_message = in_msg_full.begin_parse();
+    full_message~skip_bits(4);
+    slice sender = full_message~load_msg_addr();
+    (slice admin, slice jetton_wallet, slice registry, slice license_manager,
+        slice escrow, slice dispute_manager, slice verifier, cell products, cell purchases) = load_data();
+
+    if (op == op::set_jetton_wallet) {
+        throw_unless(403, equal_slice_bits(sender, admin));
+        jetton_wallet = in_msg_body~load_msg_addr();
+        save_data(admin, jetton_wallet, registry, license_manager, escrow, dispute_manager, verifier, products, purchases);
+        return ();
+    }
+    if (op == op::set_purchase_managers) {
+        throw_unless(403, equal_slice_bits(sender, admin));
+        license_manager = in_msg_body~load_msg_addr();
+        escrow = in_msg_body~load_msg_addr();
+        dispute_manager = in_msg_body~load_msg_addr();
+        verifier = in_msg_body~load_msg_addr();
+        save_data(admin, jetton_wallet, registry, license_manager, escrow, dispute_manager, verifier, products, purchases);
+        return ();
+    }
+    if (op == op::product_terms) {
+        throw_unless(403, equal_slice_bits(sender, registry));
+        int product_id = in_msg_body~load_uint(256);
+        cell terms = begin_cell().store_slice(in_msg_body).end_cell();
+        products = products.udict_set_ref(256, product_id, terms);
+        save_data(admin, jetton_wallet, registry, license_manager, escrow, dispute_manager, verifier, products, purchases);
+        return ();
+    }
+
+    if (op == op::transfer_notification) {
+        throw_unless(401, equal_slice_bits(sender, jetton_wallet));
+        int amount = in_msg_body~load_coins();
+        slice buyer = in_msg_body~load_msg_addr();
+        int payload_by_ref = in_msg_body~load_uint(1);
+        slice payload = payload_by_ref ? in_msg_body~load_ref().begin_parse() : in_msg_body;
+        int purchase_id = payload~load_uint(256);
+        int product_id = payload~load_uint(256);
+        slice seller = payload~load_msg_addr();
+        int expires_at = payload~load_uint(64);
+        throw_unless(402, amount > 0);
+        throw_unless(410, now() <= expires_at);
+        (cell existing, int purchase_found) = purchases.udict_get_ref?(256, purchase_id);
+        throw_unless(409, purchase_found == 0);
+        (cell terms_cell, int product_found) = products.udict_get_ref?(256, product_id);
+        throw_unless(404, product_found);
+        slice terms = terms_cell.begin_parse();
+        slice author = terms~load_msg_addr();
+        int price = terms~load_coins();
+        int reward = terms~load_coins();
+        int active = terms~load_uint(1);
+        throw_unless(403, active & equal_slice_bits(author, seller));
+        throw_unless(402, amount == price);
+
+        int author_share = muldiv(amount, 9000, 10000);
+        int distribution_budget = amount - author_share;
+        cell purchase = begin_cell()
+            .store_slice(buyer).store_slice(seller).store_uint(product_id, 256)
+            .store_coins(amount).store_coins(author_share).store_coins(distribution_budget)
+            .store_coins(reward).store_uint(expires_at, 64).store_uint(now(), 64)
+            .store_uint(1, 1).end_cell();
+        purchases = purchases.udict_set_ref(256, purchase_id, purchase);
+        save_data(admin, jetton_wallet, registry, license_manager, escrow, dispute_manager, verifier, products, purchases);
+
+        if (author_share > 0) {
+            send_jettons(jetton_wallet, seller, author_share, query_id, 0, null());
+        }
+        cell fund = begin_cell()
+            .store_uint(op::fund_purchase, 32).store_uint(query_id, 64)
+            .store_uint(purchase_id, 256).store_coins(reward).end_cell();
+        send_jettons(jetton_wallet, escrow, distribution_budget, query_id, 30000000, fund);
+        cell issue = begin_cell()
+            .store_uint(op::issue_license, 32).store_uint(query_id, 64)
+            .store_uint(purchase_id, 256).store_uint(product_id, 256)
+            .store_slice(buyer).end_cell();
+        send_message(license_manager, 30000000, issue);
+        return ();
+    }
+
+    if (op == op::confirm_transfer) {
+        throw_unless(403, equal_slice_bits(sender, verifier));
+        int purchase_id = in_msg_body~load_uint(256);
+        slice seeder = in_msg_body~load_msg_addr();
+        int chunk_hash = in_msg_body~load_uint(256);
+        (_, int found) = purchases.udict_get_ref?(256, purchase_id);
+        throw_unless(404, found);
+        cell record = begin_cell()
+            .store_uint(op::record_transfer, 32).store_uint(query_id, 64)
+            .store_uint(purchase_id, 256).store_slice(seeder)
+            .store_uint(chunk_hash, 256).end_cell();
+        send_message(escrow, 30000000, record);
+        return ();
+    }
+
+    ;; TON expands a verified batch into individual asynchronous escrow messages.
+    ;; Dictionary keys are chunk hashes; at most 64 transfers are accepted.
+    if (op == op::confirm_transfer_batch) {
+        throw_unless(403, equal_slice_bits(sender, verifier));
+        int purchase_id = in_msg_body~load_uint(256);
+        slice seeder = in_msg_body~load_msg_addr();
+        cell chunks = in_msg_body~load_ref();
+        (_, int found) = purchases.udict_get_ref?(256, purchase_id);
+        throw_unless(404, found);
+        int batch_count = 0;
+        int more = 1;
+        while ((batch_count < 64) & more) {
+            (cell remaining, int chunk_hash, slice ignored_value, int chunk_found) = chunks.udict_delete_get_min(256);
+            if (chunk_found) {
+                chunks = remaining;
+                cell record = begin_cell()
+                    .store_uint(op::record_transfer, 32).store_uint(query_id, 64)
+                    .store_uint(purchase_id, 256).store_slice(seeder)
+                    .store_uint(chunk_hash, 256).end_cell();
+                send_message(escrow, 30000000, record);
+                batch_count += 1;
+            }
+            more = chunk_found;
+        }
+        (_, _, int left) = chunks.udict_get_min?(256);
+        throw_unless(402, (left == 0) & (batch_count > 0));
+        return ();
+    }
+
+    if (op == op::open_dispute) {
+        int purchase_id = in_msg_body~load_uint(256);
+        slice seeder = in_msg_body~load_msg_addr();
+        int evidence = in_msg_body~load_uint(256);
+        (cell value, int found) = purchases.udict_get_ref?(256, purchase_id);
+        throw_unless(404, found);
+        slice purchase = value.begin_parse();
+        slice buyer = purchase~load_msg_addr();
+        slice seller = purchase~load_msg_addr();
+        purchase~load_uint(256); purchase~load_coins(); purchase~load_coins();
+        purchase~load_coins(); purchase~load_coins(); purchase~load_uint(64);
+        int paid_at = purchase~load_uint(64);
+        throw_unless(410, now() <= paid_at + 604800);
+        slice unset = begin_cell().store_uint(0, 2).end_cell().begin_parse();
+        int purchase_dispute = equal_slice_bits(seeder, unset);
+        throw_unless(403, equal_slice_bits(sender, buyer) | equal_slice_bits(sender, seller)
+            | ((purchase_dispute == 0) & equal_slice_bits(sender, seeder)));
+        cell forwarded = begin_cell()
+            .store_uint(op::forward_dispute, 32).store_uint(query_id, 64)
+            .store_uint(purchase_id, 256).store_slice(seeder).store_slice(buyer)
+            .store_uint(evidence, 256).end_cell();
+        send_message(dispute_manager, 50000000, forwarded);
+        return ();
+    }
+    throw(400);
+}
+
+cell get_purchase(int purchase_id) method_id {
+    (_, _, _, _, _, _, _, _, cell purchases) = load_data();
+    (cell purchase, int found) = purchases.udict_get_ref?(256, purchase_id);
+    throw_unless(404, found);
+    return purchase;
+}
+
+cell get_product_terms(int product_id) method_id {
+    (_, _, _, _, _, _, _, cell products, _) = load_data();
+    (cell terms, int found) = products.udict_get_ref?(256, product_id);
+    throw_unless(404, found);
+    return terms;
+}

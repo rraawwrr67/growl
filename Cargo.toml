@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/growl-core",
     "crates/growl-auth",
+    "crates/growl-payments",
     "crates/growl-store",
     "crates/growl-p2p",
     "crates/growl-econ",

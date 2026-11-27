@@ -20,6 +20,7 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 growl-core = { path = "../../crates/growl-core" }
 growl-auth = { path = "../../crates/growl-auth" }
+growl-payments = { path = "../../crates/growl-payments" }
 growl-store = { path = "../../crates/growl-store" }
 growl-p2p = { path = "../../crates/growl-p2p" }
 tokio = { version = "1", features = ["sync", "time"] }

@@ -1,0 +1,117 @@
+;; Growl USDT purchase escrow. Include the standard FunC stdlib when compiling.
+#include "stdlib.fc";
+
+const op::transfer_notification = 0x7362d09c;
+const op::transfer = 0x0f8a7ea5;
+const op::set_jetton_wallet = 0x47524f01;
+const op::withdraw = 0x47524f02;
+
+(slice, slice, cell) load_data() inline {
+    slice data = get_data().begin_parse();
+    return (data~load_msg_addr(), data~load_msg_addr(), data~load_dict());
+}
+
+() save_data(slice admin, slice jetton_wallet, cell payments) impure inline {
+    set_data(begin_cell().store_slice(admin).store_slice(jetton_wallet).store_dict(payments).end_cell());
+}
+
+(cell, int) find_payment(cell payments, int purchase_id) inline {
+    return payments.udict_get_ref?(256, purchase_id);
+}
+
+() recv_internal(int balance, int msg_value, cell in_msg_full, slice in_msg_body) impure {
+    if (in_msg_body.slice_empty?()) { return (); }
+    int op = in_msg_body~load_uint(32);
+    int query_id = in_msg_body~load_uint(64);
+    slice full_message = in_msg_full.begin_parse();
+    full_message~skip_bits(4);
+    slice sender = full_message~load_msg_addr();
+    (slice admin, slice jetton_wallet, cell payments) = load_data();
+
+    if (op == op::set_jetton_wallet) {
+        throw_unless(403, equal_slice_bits(sender, admin));
+        slice configured = in_msg_body~load_msg_addr();
+        ;; The asset wallet is immutable after setup so existing obligations
+        ;; can never be stranded by an administrator changing token contracts.
+        slice unset = begin_cell().store_uint(0, 2).end_cell().begin_parse();
+        throw_unless(409, equal_slice_bits(jetton_wallet, unset));
+        jetton_wallet = configured;
+        save_data(admin, jetton_wallet, payments);
+        return ();
+    }
+
+    if (op == op::transfer_notification) {
+        throw_unless(401, equal_slice_bits(sender, jetton_wallet));
+        int amount = in_msg_body~load_coins();
+        slice buyer = in_msg_body~load_msg_addr();
+        int payload_by_ref = in_msg_body~load_uint(1);
+        slice payload = payload_by_ref ? in_msg_body~load_ref().begin_parse() : in_msg_body;
+        int purchase_id = payload~load_uint(256);
+        int product_id = payload~load_uint(256);
+        slice seller = payload~load_msg_addr();
+        int expires_at = payload~load_uint(64);
+        throw_unless(402, amount > 0);
+        throw_unless(410, now() <= expires_at);
+        (cell existing, int found) = find_payment(payments, purchase_id);
+        throw_unless(409, found == 0);
+
+        cell record = begin_cell()
+            .store_coins(amount)
+            .store_slice(buyer)
+            .store_slice(seller)
+            .store_uint(product_id, 256)
+            .store_uint(1, 8) ;; 1 = paid, 2 = withdrawn
+            .end_cell();
+        payments = payments.udict_set_ref(256, purchase_id, record);
+        save_data(admin, jetton_wallet, payments);
+        return ();
+    }
+
+    if (op == op::withdraw) {
+        int purchase_id = in_msg_body~load_uint(256);
+        (cell record, int found) = find_payment(payments, purchase_id);
+        throw_unless(404, found);
+        slice data = record.begin_parse();
+        int amount = data~load_coins();
+        slice buyer = data~load_msg_addr();
+        slice seller = data~load_msg_addr();
+        int product_id = data~load_uint(256);
+        int state = data~load_uint(8);
+        throw_unless(403, equal_slice_bits(sender, seller));
+        throw_unless(409, state == 1);
+
+        ;; Mark first, then send the Jetton transfer. Reusing this purchase is
+        ;; impossible even if the outgoing message is retried.
+        cell updated = begin_cell()
+            .store_coins(amount).store_slice(buyer).store_slice(seller)
+            .store_uint(product_id, 256).store_uint(2, 8).end_cell();
+        payments = payments.udict_set_ref(256, purchase_id, updated);
+        save_data(admin, jetton_wallet, payments);
+
+        cell transfer_body = begin_cell()
+            .store_uint(op::transfer, 32).store_uint(query_id, 64)
+            .store_coins(amount).store_slice(seller).store_slice(seller)
+            .store_uint(0, 1) ;; no custom payload
+            .store_coins(0).store_uint(0, 1) ;; no forward payload
+            .end_cell();
+        cell message = begin_cell()
+            .store_uint(0x18, 6).store_slice(jetton_wallet).store_coins(0)
+            .store_uint(0, 107).store_uint(1, 1).store_ref(transfer_body)
+            .end_cell();
+        send_raw_message(message, 0);
+        return ();
+    }
+    throw(400);
+}
+
+(slice, slice) get_configuration() method_id {
+    (slice admin, slice jetton_wallet, _) = load_data();
+    return (admin, jetton_wallet);
+}
+
+cell get_purchase(int purchase_id) method_id {
+    (_, _, cell payments) = load_data();
+    (cell record, int found) = find_payment(payments, purchase_id);
+    throw_unless(404, found);
+    return record;
+}
