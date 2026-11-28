@@ -27,6 +27,7 @@ import {
 import type { PaymentCatalog, Purchase } from "./payments";
 import type { WalletNetwork, Web3Profile } from "./walletAuth";
 import { loadDemoPurchases, saveDemoPurchases } from "./demoPurchases";
+import { useLanguage, useTranslation } from "./language";
 
 interface ProductFile {
   rootHash: string;
@@ -34,12 +35,22 @@ interface ProductFile {
 }
 
 const STATUS_COPY = {
-  awaiting_payment: "Ожидает оплаты",
-  submitted: "Транзакция отправлена",
-  confirming: "Подтверждается",
-  confirmed: "Лицензия выдана",
-  failed: "Ошибка проверки",
-  expired: "Котировка истекла",
+  ru: {
+    awaiting_payment: "Ожидает оплаты",
+    submitted: "Транзакция отправлена",
+    confirming: "Подтверждается",
+    confirmed: "Лицензия выдана",
+    failed: "Ошибка проверки",
+    expired: "Котировка истекла",
+  },
+  en: {
+    awaiting_payment: "Awaiting payment",
+    submitted: "Transaction submitted",
+    confirming: "Confirming",
+    confirmed: "License issued",
+    failed: "Verification failed",
+    expired: "Quote expired",
+  },
 } as const;
 
 function randomHex(bytes: number): string {
@@ -72,6 +83,8 @@ export default function PaymentsView({
   onNotice: (message: string) => void;
   onDownload: (rootHash: string, purchaseId: string) => void;
 }) {
+  const { language, locale } = useLanguage();
+  const t = useTranslation();
   const [catalog, setCatalog] = useState<PaymentCatalog | null>(null);
   const [purchases, setPurchases] = useState<Purchase[]>(() => demo ? loadDemoPurchases(walletProfile.id) : []);
   const [current, setCurrent] = useState<Purchase | null>(null);
@@ -123,16 +136,16 @@ export default function PaymentsView({
           const next = await refreshPurchase(authToken, purchase.id);
           setPurchases((items) => items.map((item) => item.id === next.id ? next : item));
           setCurrent((item) => item?.id === next.id ? next : item);
-          if (next.status === "confirmed") onNotice(`Лицензия выдана: ${next.productTitle}`);
+          if (next.status === "confirmed") onNotice(t(`Лицензия выдана: ${next.productTitle}`, `License issued: ${next.productTitle}`));
         }
       } catch (pollError) {
-        setError(`Проверка продолжится автоматически: ${String(pollError)}`);
+        setError(t(`Проверка продолжится автоматически: ${String(pollError)}`, `Verification will continue automatically: ${String(pollError)}`));
       } finally {
         polling.current = false;
       }
     }, 8000);
     return () => window.clearInterval(timer);
-  }, [authToken, demo, onNotice, purchases]);
+  }, [authToken, demo, onNotice, purchases, t]);
 
   const selectedProduct = useMemo(
     () => catalog?.products.find((product) => product.rootHash === productHash) ?? null,
@@ -202,12 +215,12 @@ export default function PaymentsView({
           },
         };
         updatePurchase(confirmed);
-        onNotice("Демо-лицензия создана локально. Блокчейн-транзакция не выполнялась.");
+        onNotice(t("Демо-лицензия создана локально. Блокчейн-транзакция не выполнялась.", "Demo license created locally. No blockchain transaction was made."));
       } else {
         const transaction = await sendPurchaseTransaction(current);
         const submitted = await submitPurchase(authToken, current.id, transaction);
         updatePurchase(submitted);
-        onNotice(submitted.status === "confirmed" ? "Платёж подтверждён, лицензия выдана." : "Транзакция принята к проверке. Лицензия будет выдана после подтверждений.");
+        onNotice(submitted.status === "confirmed" ? t("Платёж подтверждён, лицензия выдана.", "Payment confirmed, license issued.") : t("Транзакция принята к проверке. Лицензия будет выдана после подтверждений.", "Transaction accepted for verification. The license will be issued after confirmations."));
       }
     } catch (payError) {
       setError(String(payError));
@@ -222,7 +235,7 @@ export default function PaymentsView({
     try {
       const next = await refreshPurchase(authToken, current.id);
       updatePurchase(next);
-      if (next.status === "confirmed") onNotice("Платёж подтверждён, лицензия выдана.");
+      if (next.status === "confirmed") onNotice(t("Платёж подтверждён, лицензия выдана.", "Payment confirmed, license issued."));
     } catch (refreshError) {
       setError(String(refreshError));
     } finally {
@@ -234,27 +247,27 @@ export default function PaymentsView({
     if (!current) return;
     try {
       await navigator.clipboard.writeText(current.id);
-      onNotice("ID покупки скопирован.");
+      onNotice(t("ID покупки скопирован.", "Purchase ID copied."));
     } catch {
-      setError("Не удалось скопировать ID. Разрешите доступ к буферу обмена.");
+      setError(t("Не удалось скопировать ID. Разрешите доступ к буферу обмена.", "Could not copy the ID. Allow clipboard access."));
     }
   };
 
   return (
     <div className="payments-view">
       <div className="page-heading">
-        <div><h1>Покупки и лицензии</h1><p>Единая оплата через EVM Layer 2 и TON</p></div>
-        <span className="payment-mode">{demo ? "Демо без транзакций" : "On-chain verification"}</span>
+        <div><h1>{t("Покупки и лицензии", "Purchases and licenses")}</h1><p>{t("Единая оплата через EVM Layer 2 и TON", "Unified payments through EVM Layer 2 and TON")}</p></div>
+        <span className="payment-mode">{demo ? t("Демо без транзакций", "Demo without transactions") : "On-chain verification"}</span>
       </div>
 
-      <section className="payment-networks" aria-label="Платёжная сеть">
+      <section className="payment-networks" aria-label={t("Платёжная сеть", "Payment network")}>
         <button type="button" className={network === "evm" ? "active" : ""} disabled={busy} onClick={() => {
           if (current?.network !== "evm") setCurrent(null);
           setNetwork("evm");
           setError(null);
         }} aria-pressed={network === "evm"}>
           <span className="network-symbol">Ξ</span><span><strong>Base</strong><small>EVM Layer 2 · USDC</small></span>
-          {catalog && <i className={catalog.evmEnabled ? "ready" : ""}>{catalog.evmEnabled ? "Готово" : "Не настроено"}</i>}
+          {catalog && <i className={catalog.evmEnabled ? "ready" : ""}>{catalog.evmEnabled ? t("Готово", "Ready") : t("Не настроено", "Not configured")}</i>}
         </button>
         <button type="button" className={network === "ton" ? "active" : ""} disabled={busy} onClick={() => {
           if (current?.network !== "ton") setCurrent(null);
@@ -262,13 +275,13 @@ export default function PaymentsView({
           setError(null);
         }} aria-pressed={network === "ton"}>
           <span className="network-symbol ton">◆</span><span><strong>TON</strong><small>TON Connect · USDT Jetton</small></span>
-          {catalog && <i className={catalog.tonEnabled ? "ready" : ""}>{catalog.tonEnabled ? "Готово" : "Не настроено"}</i>}
+          {catalog && <i className={catalog.tonEnabled ? "ready" : ""}>{catalog.tonEnabled ? t("Готово", "Ready") : t("Не настроено", "Not configured")}</i>}
         </button>
       </section>
 
       {!current ? (
         <section className="checkout-panel">
-          <div className="section-heading"><div><h2>Выберите продукт</h2><p>Котировка фиксирует сумму, продавца и срок оплаты</p></div><CircleDollarSign size={22} /></div>
+          <div className="section-heading"><div><h2>{t("Выберите продукт", "Choose a product")}</h2><p>{t("Котировка фиксирует сумму, продавца и срок оплаты", "The quote fixes the amount, seller, and payment deadline")}</p></div><CircleDollarSign size={22} /></div>
           {catalog?.products.length ? (
             <div className="payment-products">
               {catalog.products.map((product) => (
@@ -280,88 +293,88 @@ export default function PaymentsView({
               ))}
             </div>
           ) : (
-            <div className="payment-empty"><FileBox size={25} /><strong>Нет продуктов для оплаты</strong><span>Опубликуйте файл — он появится в каталоге.</span></div>
+            <div className="payment-empty"><FileBox size={25} /><strong>{t("Нет продуктов для оплаты", "No products to purchase")}</strong><span>{t("Опубликуйте файл — он появится в каталоге.", "Publish a file and it will appear in the catalog.")}</span></div>
           )}
           {walletAvailable && (
             <label className="payment-wallet-select">
-              <span><Wallet size={16} /> Адрес плательщика</span>
+              <span><Wallet size={16} /> {t("Адрес плательщика", "Payer address")}</span>
               <select value={paymentAddress} disabled={busy} onChange={(event) => setPaymentAddress(event.target.value)}>
                 {paymentWallets.map((wallet) => <option key={wallet.address} value={wallet.address}>{short(wallet.address)}</option>)}
               </select>
-              <small>Авторизация профиля не выбирает сеть оплаты автоматически.</small>
+              <small>{t("Авторизация профиля не выбирает сеть оплаты автоматически.", "Profile authentication does not automatically select the payment network.")}</small>
             </label>
           )}
-          {!walletAvailable && <p className="payment-warning"><Wallet size={16} /> Сначала привяжите {network === "evm" ? "EVM" : "TON Mainnet"}-кошелёк в профиле.</p>}
-          {walletAvailable && !networkEnabled && <p className="payment-warning"><ShieldCheck size={16} /> Для этой сети нужно задать адреса контракта и продавца в конфигурации.</p>}
+          {!walletAvailable && <p className="payment-warning"><Wallet size={16} /> {t(`Сначала привяжите ${network === "evm" ? "EVM" : "TON Mainnet"}-кошелёк в профиле.`, `Link a ${network === "evm" ? "EVM" : "TON Mainnet"} wallet in your profile first.`)}</p>}
+          {walletAvailable && !networkEnabled && <p className="payment-warning"><ShieldCheck size={16} /> {t("Для этой сети нужно задать адреса контракта и продавца в конфигурации.", "The contract and seller addresses must be configured for this network.")}</p>}
           <button type="button" className="checkout-button" disabled={!selectedProduct || !paymentAddress || !walletAvailable || !networkEnabled || busy} onClick={() => void create()}>
             {busy ? <LoaderCircle className="spin" size={18} /> : <ChevronRight size={18} />}
-            {selectedProduct ? `Создать счёт на ${formatTokenAmount(selectedProduct.priceUsdMicros.toString())} ${network === "evm" ? "USDC" : "USDT"}` : "Выберите продукт"}
+            {selectedProduct ? t(`Создать счёт на ${formatTokenAmount(selectedProduct.priceUsdMicros.toString())} ${network === "evm" ? "USDC" : "USDT"}`, `Create an invoice for ${formatTokenAmount(selectedProduct.priceUsdMicros.toString())} ${network === "evm" ? "USDC" : "USDT"}`) : t("Выберите продукт", "Choose a product")}
           </button>
         </section>
       ) : (
         <section className={`checkout-panel purchase-${current.status}`}>
           <div className="purchase-topline">
-            <span className={`payment-status status-${current.status}`}><i />{STATUS_COPY[current.status]}</span>
-            <button type="button" className="purchase-id" onClick={() => void copyId()} title="Копировать ID покупки">ID {short(current.id)} <Copy size={13} /></button>
+            <span className={`payment-status status-${current.status}`}><i />{STATUS_COPY[language][current.status]}</span>
+            <button type="button" className="purchase-id" onClick={() => void copyId()} title={t("Копировать ID покупки", "Copy purchase ID")}>ID {short(current.id)} <Copy size={13} /></button>
           </div>
           <div className="purchase-product">
-            <span><FileBox size={25} /></span><div><small>Продукт</small><h2>{current.productTitle}</h2></div>
+            <span><FileBox size={25} /></span><div><small>{t("Продукт", "Product")}</small><h2>{current.productTitle}</h2></div>
             <strong>{formatTokenAmount(current.amount)} <small>{current.asset}</small></strong>
           </div>
           <ol className="payment-steps">
-            <li className="done"><span><Check size={14} /></span><div><strong>Счёт создан</strong><small>Цена и продавец зафиксированы</small></div></li>
-            <li className={current.submissionRef ? "done" : "active"}><span>{current.submissionRef ? <Check size={14} /> : "2"}</span><div><strong>Подтверждение в кошельке</strong><small>{current.network === "evm" ? "При необходимости сначала approve точной суммы USDC" : "Jetton transfer через TON Connect"}</small></div></li>
-            <li className={current.license ? "done" : current.submissionRef ? "active" : ""}><span>{current.license ? <Check size={14} /> : "3"}</span><div><strong>Проверка и лицензия</strong><small>{current.submissionRef ? `${current.confirmations} из ${current.requiredConfirmations} подтверждений` : "После on-chain подтверждения"}</small></div></li>
+            <li className="done"><span><Check size={14} /></span><div><strong>{t("Счёт создан", "Invoice created")}</strong><small>{t("Цена и продавец зафиксированы", "Price and seller are fixed")}</small></div></li>
+            <li className={current.submissionRef ? "done" : "active"}><span>{current.submissionRef ? <Check size={14} /> : "2"}</span><div><strong>{t("Подтверждение в кошельке", "Wallet confirmation")}</strong><small>{current.network === "evm" ? t("При необходимости сначала approve точной суммы USDC", "Approve the exact USDC amount first if needed") : "Jetton transfer via TON Connect"}</small></div></li>
+            <li className={current.license ? "done" : current.submissionRef ? "active" : ""}><span>{current.license ? <Check size={14} /> : "3"}</span><div><strong>{t("Проверка и лицензия", "Verification and license")}</strong><small>{current.submissionRef ? t(`${current.confirmations} из ${current.requiredConfirmations} подтверждений`, `${current.confirmations} of ${current.requiredConfirmations} confirmations`) : t("После on-chain подтверждения", "After on-chain confirmation")}</small></div></li>
           </ol>
           {current.failureReason && <p className="payment-error" role="alert">{current.failureReason}</p>}
           <div className="purchase-meta">
-            <span><Clock3 size={14} /> {current.status === "awaiting_payment" ? `Оплатить до ${new Date(current.expiresAtMs).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" })}` : `Сеть: ${current.network === "evm" ? "Base" : "TON"}`}</span>
-            <span title={current.buyerAddress}>Покупатель: {short(current.buyerAddress)}</span>
+            <span><Clock3 size={14} /> {current.status === "awaiting_payment" ? t(`Оплатить до ${new Date(current.expiresAtMs).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" })}`, `Pay by ${new Date(current.expiresAtMs).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" })}`) : t(`Сеть: ${current.network === "evm" ? "Base" : "TON"}`, `Network: ${current.network === "evm" ? "Base" : "TON"}`)}</span>
+            <span title={current.buyerAddress}>{t("Покупатель:", "Buyer:")} {short(current.buyerAddress)}</span>
           </div>
           {current.license ? (
             <>
               <div className="license-card">
-                <span><KeyRound size={24} /></span><div><small>Лицензия активна</small><strong>{current.license.id}</strong><p>Выдана {new Date(current.license.issuedAtMs).toLocaleString("ru-RU")}</p></div><BadgeCheck size={25} />
+                <span><KeyRound size={24} /></span><div><small>{t("Лицензия активна", "License active")}</small><strong>{current.license.id}</strong><p>{t("Выдана", "Issued")} {new Date(current.license.issuedAtMs).toLocaleString(locale)}</p></div><BadgeCheck size={25} />
               </div>
               {!demo && (
                 <button type="button" className="checkout-button" onClick={() => onDownload(current.productId, current.id)}>
-                  <Download size={18} /> Скачать продукт и подтверждать передачи
+                  <Download size={18} /> {t("Скачать продукт и подтверждать передачи", "Download product and verify transfers")}
                 </button>
               )}
             </>
           ) : (
             <button type="button" className="checkout-button" disabled={busy || current.status === "expired" || current.status === "failed"} onClick={() => current.submissionRef ? void refreshCurrent() : void pay()}>
               {busy ? <LoaderCircle className="spin" size={18} /> : current.submissionRef ? <RefreshCw size={18} /> : <Wallet size={18} />}
-              {busy ? "Выполняем…" : current.submissionRef ? "Проверить транзакцию" : demo ? "Сымитировать демо-платёж" : `Оплатить ${formatTokenAmount(current.amount)} ${current.asset}`}
+              {busy ? t("Выполняем…", "Processing…") : current.submissionRef ? t("Проверить транзакцию", "Check transaction") : demo ? t("Сымитировать демо-платёж", "Simulate demo payment") : t(`Оплатить ${formatTokenAmount(current.amount)} ${current.asset}`, `Pay ${formatTokenAmount(current.amount)} ${current.asset}`)}
             </button>
           )}
           {(current.status === "confirmed" || current.status === "failed" || current.status === "expired") && (
-            <button type="button" className="new-purchase-button" onClick={() => setCurrent(null)}>Вернуться к продуктам</button>
+            <button type="button" className="new-purchase-button" onClick={() => setCurrent(null)}>{t("Вернуться к продуктам", "Back to products")}</button>
           )}
           <p className="payment-security"><ShieldCheck size={15} /> {demo
-            ? "Демо-лицензия создаётся локально, без Rust-проверки и блокчейн-транзакции."
-            : "Лицензия выдаётся Rust-слоем только после проверки суммы, покупателя, продавца, продукта и ID."}</p>
+            ? t("Демо-лицензия создаётся локально, без Rust-проверки и блокчейн-транзакции.", "The demo license is created locally, without Rust verification or a blockchain transaction.")
+            : t("Лицензия выдаётся Rust-слоем только после проверки суммы, покупателя, продавца, продукта и ID.", "The Rust layer issues the license only after verifying the amount, buyer, seller, product, and ID.")}</p>
         </section>
       )}
 
-      {error && <div className="payment-error" role="alert">{error}<button type="button" onClick={() => setError(null)}>Закрыть</button></div>}
+      {error && <div className="payment-error" role="alert">{error}<button type="button" onClick={() => setError(null)}>{t("Закрыть", "Close")}</button></div>}
 
       <section className="purchase-history">
-        <div className="section-heading"><div><h2>История покупок</h2><p>Каждая покупка — отдельное финансовое обязательство</p></div><span>{purchases.length}</span></div>
+        <div className="section-heading"><div><h2>{t("История покупок", "Purchase history")}</h2><p>{t("Каждая покупка — отдельное финансовое обязательство", "Each purchase is a separate financial obligation")}</p></div><span>{purchases.length}</span></div>
         {purchases.length ? purchases.map((purchase) => {
           const explorer = explorerUrl(purchase);
           return (
             <div className="purchase-history-row" key={purchase.id}>
               <button type="button" className="purchase-history-main" onClick={() => setCurrent(purchase)}>
                 <span className={`history-icon status-${purchase.status}`}><CircleDollarSign size={19} /></span>
-                <span><strong>{purchase.productTitle}</strong><small>{purchase.network === "evm" ? "Base · USDC" : "TON · USDT"} · {STATUS_COPY[purchase.status]}</small></span>
+                <span><strong>{purchase.productTitle}</strong><small>{purchase.network === "evm" ? "Base · USDC" : "TON · USDT"} · {STATUS_COPY[language][purchase.status]}</small></span>
                 <b>{formatTokenAmount(purchase.amount)} <small>{purchase.asset}</small></b>
                 {!explorer && <ChevronRight size={16} />}
               </button>
-              {explorer && <a className="purchase-explorer" href={explorer} target="_blank" rel="noreferrer" aria-label="Открыть транзакцию в обозревателе"><ExternalLink size={16} /></a>}
+              {explorer && <a className="purchase-explorer" href={explorer} target="_blank" rel="noreferrer" aria-label={t("Открыть транзакцию в обозревателе", "Open transaction in explorer")}><ExternalLink size={16} /></a>}
             </div>
           );
-        }) : <div className="history-empty">Здесь появятся счета, подтверждения и лицензии.</div>}
+        }) : <div className="history-empty">{t("Здесь появятся счета, подтверждения и лицензии.", "Invoices, confirmations, and licenses will appear here.")}</div>}
       </section>
     </div>
   );

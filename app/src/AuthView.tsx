@@ -14,6 +14,9 @@ import {
   X,
 } from "lucide-react";
 import type { AuthOutcome } from "./walletAuth";
+import { useLanguage } from "./language";
+import type { Language } from "./language";
+import LanguageToggle from "./LanguageToggle";
 
 type WalletId = "ethereum" | "ton";
 
@@ -22,23 +25,94 @@ const WALLET_OPTIONS: { id: WalletId; name: string; wallets: string }[] = [
   { id: "ton", name: "TON", wallets: "Tonkeeper, MyTonWallet · TON Connect" },
 ];
 
-const TUTORIAL_STEPS = [
-  {
-    title: "Подключите кошелёк",
-    copy: "Выберите Ethereum или TON и подпишите одноразовое сообщение. Пароль, транзакция и комиссия сети не нужны.",
-    icon: Wallet,
+const AUTH_COPY = {
+  ru: {
+    languageToggle: "RU",
+    languageLabel: "Switch to English",
+    titleBefore: "С",
+    titleAccent: "возвращением",
+    subtitle: "Подключите кошелёк, чтобы продолжить путешествие.",
+    walletOptionsLabel: "Выбор сети кошелька",
+    waiting: "Ожидаем подпись…",
+    connect: (wallet?: string) => `Подключить ${wallet ?? "кошелёк"}`,
+    tauriNotice: "Вход — только подпись сообщения. Без транзакции, комиссии и разрешения на списание.",
+    browserNotice: "Браузерный предпросмотр: демо-профиль, без реального кошелька и транзакций.",
+    firstTime: "Впервые в Growl?",
+    tutorialTrigger: "Как пользоваться сервисом",
+    artTitle: "Ваш контент. Ваша сеть.",
+    artCopy: "Делитесь файлами и получайте награды.",
+    rejected: "Запрос отклонён или отменён. Кошелёк не подключён.",
+    tutorial: {
+      title: "Как пользоваться Growl",
+      description: "Три шага до первой раздачи",
+      close: "Закрыть обучение",
+      step: "Шаг",
+      security: "Ключи всегда остаются у вас",
+      done: "Всё понятно",
+      steps: [
+        {
+          title: "Подключите кошелёк",
+          copy: "Выберите Ethereum или TON и подпишите одноразовое сообщение. Пароль, транзакция и комиссия сети не нужны.",
+          icon: Wallet,
+        },
+        {
+          title: "Добавьте или найдите контент",
+          copy: "Опубликуйте файл в библиотеке либо вставьте root hash для скачивания. Growl проверяет каждую часть по SHA-256.",
+          icon: FileUp,
+        },
+        {
+          title: "Оставайтесь на раздаче",
+          copy: "Делитесь проверенными данными с сетью и получайте бонусы. Прогресс и состояние узла видны в разделе «Передачи».",
+          icon: Download,
+        },
+      ],
+    },
   },
-  {
-    title: "Добавьте или найдите контент",
-    copy: "Опубликуйте файл в библиотеке либо вставьте root hash для скачивания. Growl проверяет каждую часть по SHA-256.",
-    icon: FileUp,
+  en: {
+    languageToggle: "EN",
+    languageLabel: "Переключить на русский",
+    titleBefore: "Welcome",
+    titleAccent: "back",
+    subtitle: "Connect your wallet to continue the adventure.",
+    walletOptionsLabel: "Wallet network selection",
+    waiting: "Waiting for signature…",
+    connect: (wallet?: string) => `Connect ${wallet ?? "wallet"}`,
+    tauriNotice: "Sign in with a message signature only. No transaction, fee, or spending approval.",
+    browserNotice: "Browser preview: demo profile, no real wallet or transactions.",
+    firstTime: "New to Growl?",
+    tutorialTrigger: "How it works",
+    artTitle: "Your content. Your network.",
+    artCopy: "Share files and earn rewards.",
+    rejected: "Request was rejected or cancelled. Wallet not connected.",
+    tutorial: {
+      title: "How Growl works",
+      description: "Three steps to your first transfer",
+      close: "Close tutorial",
+      step: "Step",
+      security: "Your keys always stay with you",
+      done: "Got it",
+      steps: [
+        {
+          title: "Connect your wallet",
+          copy: "Choose Ethereum or TON and sign a one-time message. No password, transaction, or network fee required.",
+          icon: Wallet,
+        },
+        {
+          title: "Add or find content",
+          copy: "Publish a file to your library or paste a root hash to download it. Growl verifies every chunk with SHA-256.",
+          icon: FileUp,
+        },
+        {
+          title: "Keep seeding",
+          copy: "Share verified data with the network and earn rewards. Track node progress and status in Transfers.",
+          icon: Download,
+        },
+      ],
+    },
   },
-  {
-    title: "Оставайтесь на раздаче",
-    copy: "Делитесь проверенными данными с сетью и получайте бонусы. Прогресс и состояние узла видны в разделе «Передачи».",
-    icon: Download,
-  },
-];
+};
+
+type TutorialCopy = (typeof AUTH_COPY)[Language]["tutorial"];
 
 function EthereumIcon() {
   return (
@@ -58,7 +132,7 @@ function TonIcon() {
   );
 }
 
-function TutorialDialog({ onClose }: { onClose: () => void }) {
+function TutorialDialog({ onClose, copy }: { onClose: () => void; copy: TutorialCopy }) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
 
@@ -113,47 +187,49 @@ function TutorialDialog({ onClose }: { onClose: () => void }) {
         <div className="tutorial-heading">
           <span className="tutorial-heading-icon"><BookOpen size={22} /></span>
           <div>
-            <h2 id="tutorial-title">Как пользоваться Growl</h2>
-            <p id="tutorial-description">Три шага до первой раздачи</p>
+            <h2 id="tutorial-title">{copy.title}</h2>
+            <p id="tutorial-description">{copy.description}</p>
           </div>
-          <button ref={closeRef} type="button" className="tutorial-close" onClick={onClose} aria-label="Закрыть обучение">
+          <button ref={closeRef} type="button" className="tutorial-close" onClick={onClose} aria-label={copy.close}>
             <X size={19} />
           </button>
         </div>
         <ol className="tutorial-steps">
-          {TUTORIAL_STEPS.map(({ title, copy, icon: Icon }, index) => (
+          {copy.steps.map(({ title, copy: stepCopy, icon: Icon }, index) => (
             <li key={title}>
               <span className="tutorial-step-icon"><Icon size={20} /></span>
               <div>
-                <small>Шаг {index + 1}</small>
+                <small>{copy.step} {index + 1}</small>
                 <h3>{title}</h3>
-                <p>{copy}</p>
+                <p>{stepCopy}</p>
               </div>
             </li>
           ))}
         </ol>
         <div className="tutorial-footer">
-          <span><ShieldCheck size={16} /> Ключи всегда остаются у вас</span>
-          <button type="button" className="tutorial-done" onClick={onClose}>Всё понятно <Check size={16} /></button>
+          <span><ShieldCheck size={16} /> {copy.security}</span>
+          <button type="button" className="tutorial-done" onClick={onClose}>{copy.done} <Check size={16} /></button>
         </div>
       </div>
     </div>
   );
 }
 
-function readableError(error: unknown): string {
+function readableError(error: unknown, language: Language): string {
   const message = error instanceof Error ? error.message : String(error);
-  if (/reject|denied|cancel/i.test(message)) return "Запрос отклонён или отменён. Кошелёк не подключён.";
+  if (/reject|denied|cancel/i.test(message)) return AUTH_COPY[language].rejected;
   return message.replace(/^Error:\s*/i, "");
 }
 
 export default function AuthView({ onAuthenticated }: { onAuthenticated: (outcome: AuthOutcome) => void }) {
+  const { language } = useLanguage();
   const [selectedWallet, setSelectedWallet] = useState<WalletId | null>(null);
   const [tutorialOpen, setTutorialOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const tutorialTriggerRef = useRef<HTMLButtonElement>(null);
   const selectedName = WALLET_OPTIONS.find((wallet) => wallet.id === selectedWallet)?.name;
+  const copy = AUTH_COPY[language];
 
   useEffect(() => {
     if (!tutorialOpen) return;
@@ -186,7 +262,7 @@ export default function AuthView({ onAuthenticated }: { onAuthenticated: (outcom
         : await connectTon();
       onAuthenticated(outcome);
     } catch (connectError) {
-      setError(readableError(connectError));
+      setError(readableError(connectError, language));
     } finally {
       setBusy(false);
     }
@@ -196,17 +272,20 @@ export default function AuthView({ onAuthenticated }: { onAuthenticated: (outcom
     <main className="auth-page">
       <section className="auth-window" aria-labelledby="auth-title">
         <div className="auth-panel">
-          <div className="auth-brand" aria-label="Growl">
-            <span className="auth-brand-mark"><Hexagon size={25} /><Share2 size={12} /></span>
-            <span>Growl</span>
+          <div className="auth-topline">
+            <div className="auth-brand" aria-label="Growl">
+              <span className="auth-brand-mark"><Hexagon size={25} /><Share2 size={12} /></span>
+              <span>Growl</span>
+            </div>
+            <LanguageToggle onToggle={() => setError(null)} />
           </div>
 
           <div className="auth-intro">
-            <h1 id="auth-title">С <span>возвращением</span></h1>
-            <p>Подключите кошелёк, чтобы продолжить путешествие.</p>
+            <h1 id="auth-title">{copy.titleBefore} <span>{copy.titleAccent}</span></h1>
+            <p>{copy.subtitle}</p>
           </div>
 
-          <div className="wallet-options" aria-label="Выбор сети кошелька">
+          <div className="wallet-options" aria-label={copy.walletOptionsLabel}>
             {WALLET_OPTIONS.map((wallet) => {
               const selected = selectedWallet === wallet.id;
               return (
@@ -236,17 +315,15 @@ export default function AuthView({ onAuthenticated }: { onAuthenticated: (outcom
 
           <button type="button" className="wallet-connect-button" disabled={!selectedWallet || busy} onClick={() => void connect()}>
             {busy ? <LoaderCircle className="spin" size={18} /> : <Wallet size={18} />}
-            {busy ? "Ожидаем подпись…" : `Подключить ${selectedName ?? "кошелёк"}`}
+            {busy ? copy.waiting : copy.connect(selectedName)}
           </button>
           <p className="wallet-feedback" aria-live="polite">
-            {error ?? ("__TAURI_INTERNALS__" in window
-              ? "Вход — только подпись сообщения. Без транзакции, комиссии и разрешения на списание."
-              : "Браузерный предпросмотр: демо-профиль, без реального кошелька и транзакций.")}
+            {error ?? ("__TAURI_INTERNALS__" in window ? copy.tauriNotice : copy.browserNotice)}
           </p>
           {error && <span className="sr-only" role="alert">{error}</span>}
 
           <div className="auth-bottom">
-            <span className="auth-bottom-note">Впервые в Growl?</span>
+            <span className="auth-bottom-note">{copy.firstTime}</span>
             <button
               ref={tutorialTriggerRef}
               type="button"
@@ -254,23 +331,23 @@ export default function AuthView({ onAuthenticated }: { onAuthenticated: (outcom
               onClick={() => setTutorialOpen(true)}
             >
               <BookOpen size={17} />
-              Как пользоваться сервисом
+              {copy.tutorialTrigger}
               <ChevronRight size={16} />
             </button>
           </div>
         </div>
 
         <div className="auth-art" aria-hidden="true">
-          <img src="/images/auth-world.jpg" alt="" />
+          <img src="/images/auth-world-cropped.jpg" alt="" />
           <div className="auth-art-shade" />
           <span className="auth-server-status"><i /> Growl · Web3 <span>•••</span></span>
           <div className="auth-art-card">
             <span><Sparkles size={23} /></span>
-            <div><strong>Ваш контент. Ваша сеть.</strong><small>Делитесь файлами и получайте награды.</small></div>
+            <div><strong>{copy.artTitle}</strong><small>{copy.artCopy}</small></div>
           </div>
         </div>
       </section>
-      {tutorialOpen && <TutorialDialog onClose={() => setTutorialOpen(false)} />}
+      {tutorialOpen && <TutorialDialog onClose={() => setTutorialOpen(false)} copy={copy.tutorial} />}
     </main>
   );
 }

@@ -2238,6 +2238,12 @@ button:not(:disabled):hover {
   padding: 24px 28px;
 }
 
+.home-topline-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
 .home-network,
 .home-profile {
   display: inline-flex;
@@ -2736,8 +2742,7 @@ button:not(:disabled):hover {
 
 .auth-window {
   position: relative;
-  display: grid;
-  grid-template-columns: 376px minmax(0, 1fr);
+  display: block;
   width: min(1320px, 100%);
   height: min(800px, calc(100dvh - 80px));
   min-height: 640px;
@@ -2749,17 +2754,102 @@ button:not(:disabled):hover {
   isolation: isolate;
 }
 
+.auth-window::before,
+.auth-window::after {
+  position: absolute;
+  left: 0;
+  z-index: 3;
+  width: 144px;
+  height: 144px;
+  border-radius: 50%;
+  background: oklch(0.68 0.2 296 / 0.46);
+  filter: blur(28px);
+  content: "";
+  pointer-events: none;
+}
+
+.auth-window::before {
+  top: 0;
+  transform: translate(-52%, -52%);
+}
+
+.auth-window::after {
+  bottom: 0;
+  transform: translate(-52%, 52%);
+}
+
 .auth-panel {
-  position: relative;
+  position: absolute;
+  inset: 0 auto 0 0;
   z-index: 2;
   display: flex;
+  width: 396px;
   min-width: 0;
   flex-direction: column;
   padding: 42px 36px 32px;
+  border-radius: 28px;
+  box-shadow:
+    22px 0 48px 4px oklch(0.1 0.045 286 / 0.46),
+    48px 0 100px oklch(0.1 0.045 286 / 0.18);
+  isolation: isolate;
+}
+
+.auth-panel::before {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border: 1px solid oklch(0.64 0.12 296 / 0.2);
+  border-radius: inherit;
   background:
-    radial-gradient(circle at 0% 100%, oklch(0.42 0.12 293 / 0.1), transparent 38%),
-    oklch(0.155 0.025 286 / 0.98);
-  box-shadow: 24px 0 70px oklch(0.1 0.035 286 / 0.26);
+    radial-gradient(circle at 0% 0%, oklch(0.58 0.18 293 / 0.14), transparent 26%),
+    radial-gradient(circle at 0% 100%, oklch(0.58 0.2 293 / 0.2), transparent 30%),
+    linear-gradient(100deg, oklch(0.145 0.025 286 / 0.995) 0%, oklch(0.155 0.025 286 / 0.985) 72%, oklch(0.165 0.03 286 / 0.97) 100%);
+  box-shadow:
+    inset 1px 0 0 oklch(0.9 0.04 296 / 0.05),
+    inset -1px 0 0 oklch(0.56 0.14 296 / 0.16);
+  content: "";
+  pointer-events: none;
+}
+
+.auth-panel,
+.tutorial-dialog {
+  font-family: "Nunito Sans Variable", "Manrope Variable", sans-serif;
+}
+
+.auth-topline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.language-toggle {
+  display: inline-flex;
+  flex: 0 0 auto;
+  min-width: 68px;
+  min-height: 44px;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 0 11px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  color: var(--text-secondary);
+  background: oklch(0.22 0.032 286 / 0.66);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  transition: color 160ms ease-out, border-color 160ms ease-out, background 160ms ease-out;
+}
+
+.language-toggle svg {
+  color: var(--accent-bright);
+}
+
+.language-toggle:hover {
+  border-color: oklch(0.62 0.14 293 / 0.5);
+  color: var(--text);
+  background: oklch(0.27 0.05 286 / 0.82);
 }
 
 .auth-brand {
@@ -2767,10 +2857,10 @@ button:not(:disabled):hover {
   align-items: center;
   gap: 12px;
   color: var(--text);
-  font-family: "Unbounded", sans-serif;
-  font-size: 14px;
-  font-weight: 600;
-  letter-spacing: -0.04em;
+  font-family: inherit;
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: -0.03em;
 }
 
 .auth-brand-mark {
@@ -2992,9 +3082,12 @@ button:not(:disabled):hover {
 }
 
 .auth-art {
-  position: relative;
+  position: absolute;
+  inset: 0;
+  z-index: 0;
   min-width: 0;
   overflow: hidden;
+  border-radius: inherit;
 }
 
 .auth-art > img,
@@ -3007,12 +3100,14 @@ button:not(:disabled):hover {
 
 .auth-art > img {
   object-fit: cover;
-  object-position: 53% 50%;
-  transform: scale(1.045);
+  object-position: 50% 50%;
+  transform: scale(1.01);
 }
 
 .auth-art-shade {
-  background: linear-gradient(0deg, oklch(0.15 0.055 286 / 0.48), transparent 42%);
+  background:
+    linear-gradient(90deg, oklch(0.15 0.055 286 / 0.12), transparent 42%),
+    linear-gradient(0deg, oklch(0.15 0.055 286 / 0.48), transparent 42%);
 }
 
 .auth-server-status {
@@ -3234,11 +3329,11 @@ button:not(:disabled):hover {
   }
 
   .auth-window {
-    grid-template-columns: 340px minmax(0, 1fr);
     height: min(760px, calc(100dvh - 48px));
   }
 
   .auth-panel {
+    width: 360px;
     padding-right: 28px;
     padding-left: 28px;
   }
@@ -3265,10 +3360,25 @@ button:not(:disabled):hover {
     border-radius: 0;
   }
 
+  .auth-window::before,
+  .auth-window::after {
+    display: none;
+  }
+
   .auth-panel {
+    position: relative;
+    width: 100%;
     min-height: 100dvh;
     padding: 26px 22px 24px;
+    border-radius: 0;
+    box-shadow: none;
+  }
+
+  .auth-panel::before {
+    border: 0;
+    border-radius: 0;
     background: linear-gradient(90deg, oklch(0.14 0.025 286 / 0.97), oklch(0.17 0.035 286 / 0.9));
+    mask-image: none;
   }
 
   .auth-panel > * {

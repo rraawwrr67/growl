@@ -3,6 +3,7 @@ import { ExternalLink, RefreshCw, WalletCards } from "lucide-react";
 import { demoWalletBalances, loadWalletBalances } from "./walletBalances";
 import type { WalletBalance } from "./walletBalances";
 import type { Web3Profile } from "./walletAuth";
+import { useTranslation } from "./language";
 
 function shortAddress(address: string): string {
   return `${address.slice(0, 10)}…${address.slice(-8)}`;
@@ -15,6 +16,7 @@ function explorerUrl(balance: WalletBalance): string {
 }
 
 export default function WalletBalances({ profile, demo }: { profile: Web3Profile; demo: boolean }) {
+  const t = useTranslation();
   const [balances, setBalances] = useState<WalletBalance[]>([]);
   const [loading, setLoading] = useState(true);
   const requestId = useRef(0);
@@ -42,13 +44,13 @@ export default function WalletBalances({ profile, demo }: { profile: Web3Profile
   return (
     <section className="wallet-section chain-balances" aria-busy={loading}>
       <div className="section-heading">
-        <div><h2>Балансы по сетям</h2><p>Read-only запросы к Base и TON для каждого привязанного адреса</p></div>
-        <button type="button" className="icon-action" onClick={() => void refresh()} disabled={loading} aria-label="Обновить балансы" title="Обновить балансы">
+        <div><h2>{t("Балансы по сетям", "Balances by network")}</h2><p>{t("Read-only запросы к Base и TON для каждого привязанного адреса", "Read-only requests to Base and TON for every linked address")}</p></div>
+        <button type="button" className="icon-action" onClick={() => void refresh()} disabled={loading} aria-label={t("Обновить балансы", "Refresh balances")} title={t("Обновить балансы", "Refresh balances")}>
           <RefreshCw size={17} className={loading ? "spin" : ""} />
         </button>
       </div>
       {loading && balances.length === 0 ? (
-        <div className="chain-balance-loading"><RefreshCw size={20} className="spin" /><span>Получаем состояние аккаунтов…</span></div>
+        <div className="chain-balance-loading"><RefreshCw size={20} className="spin" /><span>{t("Получаем состояние аккаунтов…", "Loading account states…")}</span></div>
       ) : (
         <div className="chain-balance-list" aria-live="polite">
           {balances.map((balance) => (
@@ -56,13 +58,13 @@ export default function WalletBalances({ profile, demo }: { profile: Web3Profile
               <div className="chain-balance-account">
                 <span className={`balance-network-mark ${balance.network}`}><WalletCards size={17} /></span>
                 <div><strong>{balance.chainName}</strong><span title={balance.address}>{shortAddress(balance.address)}</span></div>
-                {!demo && <a href={explorerUrl(balance)} target="_blank" rel="noreferrer" aria-label={`Открыть адрес ${balance.chainName} в обозревателе`}><ExternalLink size={14} /></a>}
+                {!demo && <a href={explorerUrl(balance)} target="_blank" rel="noreferrer" aria-label={t(`Открыть адрес ${balance.chainName} в обозревателе`, `Open ${balance.chainName} address in explorer`)}><ExternalLink size={14} /></a>}
               </div>
               <div className="chain-balance-assets">
                 {balance.assets.map((asset) => (
-                  <div key={asset.symbol} title={asset.error ?? `${asset.raw} атомарных единиц`}>
+                  <div key={asset.symbol} title={asset.error ?? t(`${asset.raw} атомарных единиц`, `${asset.raw} atomic units`)}>
                     <strong>{asset.display}</strong><span>{asset.symbol}</span>
-                    {asset.error && <small>Недоступно</small>}
+                    {asset.error && <small>{t("Недоступно", "Unavailable")}</small>}
                   </div>
                 ))}
               </div>
@@ -70,7 +72,7 @@ export default function WalletBalances({ profile, demo }: { profile: Web3Profile
           ))}
         </div>
       )}
-      <p className="wallet-security-note">{demo ? "Демонстрационные значения, не on-chain данные." : "Ошибка одного актива не скрывает остальные балансы. Повторите запрос при ограничении RPC."}</p>
+      <p className="wallet-security-note">{demo ? t("Демонстрационные значения, не on-chain данные.", "Demo values, not on-chain data.") : t("Ошибка одного актива не скрывает остальные балансы. Повторите запрос при ограничении RPC.", "One asset error does not hide the other balances. Retry if the RPC is rate-limited.")}</p>
     </section>
   );
 }

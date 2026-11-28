@@ -33,6 +33,8 @@ import type { LucideIcon } from "lucide-react";
 import AuthView from "./AuthView";
 import WalletBalances from "./ChainBalancePanel";
 import type { AuthOutcome, Web3Profile, WalletNetwork } from "./walletAuth";
+import { useLanguage, useTranslation } from "./language";
+import LanguageToggle from "./LanguageToggle";
 
 const PaymentsView = lazy(() => import("./PaymentsView"));
 
@@ -291,13 +293,13 @@ function mockBackend(): Backend {
   };
 }
 
-const NAV_ITEMS: { id: View; label: string; icon: LucideIcon }[] = [
-  { id: "home", label: "Главная", icon: House },
-  { id: "library", label: "Библиотека", icon: BookOpen },
-  { id: "payments", label: "Покупки", icon: CreditCard },
-  { id: "transfers", label: "Передачи", icon: ArrowDownUp },
-  { id: "profile", label: "Профиль", icon: CircleUserRound },
-  { id: "rating", label: "Рейтинг", icon: Trophy },
+const NAV_ITEMS: { id: View; label: { ru: string; en: string }; icon: LucideIcon }[] = [
+  { id: "home", label: { ru: "Главная", en: "Home" }, icon: House },
+  { id: "library", label: { ru: "Библиотека", en: "Library" }, icon: BookOpen },
+  { id: "payments", label: { ru: "Покупки", en: "Purchases" }, icon: CreditCard },
+  { id: "transfers", label: { ru: "Передачи", en: "Transfers" }, icon: ArrowDownUp },
+  { id: "profile", label: { ru: "Профиль", en: "Profile" }, icon: CircleUserRound },
+  { id: "rating", label: { ru: "Рейтинг", en: "Rating" }, icon: Trophy },
 ];
 
 function formatSize(bytes: number): string {
@@ -345,8 +347,10 @@ function Navigation({
   onChange: (view: View) => void;
   mobile?: boolean;
 }) {
+  const { language } = useLanguage();
+  const t = useTranslation();
   return (
-    <nav className={mobile ? "mobile-nav" : "main-nav"} aria-label="Основная навигация">
+    <nav className={mobile ? "mobile-nav" : "main-nav"} aria-label={t("Основная навигация", "Main navigation")}>
       {NAV_ITEMS.map(({ id, label, icon: Icon }) => (
         <button
           type="button"
@@ -354,10 +358,10 @@ function Navigation({
           className={activeView === id ? "nav-item active" : "nav-item"}
           aria-current={activeView === id ? "page" : undefined}
           onClick={() => onChange(id)}
-          title={label}
+          title={label[language]}
         >
           <Icon size={mobile ? 20 : 18} strokeWidth={1.8} />
-          <span>{label}</span>
+          <span>{label[language]}</span>
         </button>
       ))}
     </nav>
@@ -373,30 +377,32 @@ function Sidebar({
   onChange: (view: View) => void;
   profile: SeederProfile | null;
 }) {
+  const t = useTranslation();
   return (
     <aside className="sidebar">
       <Brand />
       <Navigation activeView={activeView} onChange={onChange} />
       <div className="sidebar-reward">
         <Coins size={20} aria-hidden="true" />
-        <span>Баланс сидера</span>
+        <span>{t("Баланс сидера", "Seeder balance")}</span>
         <strong>{profile?.bonusBalance ?? 0}</strong>
-        <small>бонусов за полезную раздачу</small>
+        <small>{t("бонусов за полезную раздачу", "bonuses for useful seeding")}</small>
       </div>
       <div className="sidebar-foot">
         <ShieldCheck size={16} />
-        <span>Только проверенные передачи</span>
+        <span>{t("Только проверенные передачи", "Verified transfers only")}</span>
       </div>
     </aside>
   );
 }
 
 function StatusBadge({ role }: { role: string }) {
+  const t = useTranslation();
   const seeding = role === "seeding";
   return (
     <span className={seeding ? "status-badge seeding" : "status-badge downloading"}>
       {seeding ? <Check size={13} /> : <Download size={13} />}
-      {seeding ? "На раздаче" : "Скачивание"}
+      {seeding ? t("На раздаче", "Seeding") : t("Скачивание", "Downloading")}
     </span>
   );
 }
@@ -410,6 +416,8 @@ function FileRow({
   onDownload: (rootHash: string) => void;
   onCopy: (rootHash: string) => void;
 }) {
+  const { locale } = useLanguage();
+  const t = useTranslation();
   const progress = progressOf(file);
   return (
     <article className="file-row">
@@ -425,22 +433,22 @@ function FileRow({
           <span>{formatSize(file.size)}</span>
           <span title={file.rootHash}>{file.rootHash.slice(0, 12)}…</span>
         </div>
-        <div className="file-progress" aria-label={`Готово ${progress}%`}>
+        <div className="file-progress" aria-label={t(`Готово ${progress}%`, `${progress}% complete`)}>
           <span style={{ transform: `scaleX(${progress / 100})` }} />
         </div>
         <div className="file-progress-copy">
           <span>
-            {file.chunksHave.toLocaleString("ru-RU")} / {file.chunksTotal.toLocaleString("ru-RU")} частей
+            {file.chunksHave.toLocaleString(locale)} / {file.chunksTotal.toLocaleString(locale)} {t("частей", "chunks")}
           </span>
           <span>{progress}%</span>
         </div>
       </div>
       {file.role === "downloading" ? (
-        <button type="button" className="icon-action" onClick={() => onDownload(file.rootHash)} aria-label={`Продолжить ${file.name}`} title="Продолжить">
+        <button type="button" className="icon-action" onClick={() => onDownload(file.rootHash)} aria-label={t(`Продолжить ${file.name}`, `Resume ${file.name}`)} title={t("Продолжить", "Resume")}>
           <Play size={18} />
         </button>
       ) : (
-        <button type="button" className="icon-action" onClick={() => onCopy(file.rootHash)} aria-label={`Копировать root hash ${file.name}`} title="Копировать root hash">
+        <button type="button" className="icon-action" onClick={() => onCopy(file.rootHash)} aria-label={t(`Копировать root hash ${file.name}`, `Copy root hash for ${file.name}`)} title={t("Копировать root hash", "Copy root hash")}>
           <Copy size={17} />
         </button>
       )}
@@ -457,6 +465,7 @@ function DownloadForm({
   onChange: (value: string) => void;
   onDownload: (rootHash: string) => void;
 }) {
+  const t = useTranslation();
   return (
     <form
       className="download-panel"
@@ -467,21 +476,21 @@ function DownloadForm({
     >
       <Link2 size={20} aria-hidden="true" />
       <div className="download-copy">
-        <strong>Скачать по root hash</strong>
-        <span>Проверим манифест и начнём передачу</span>
+        <strong>{t("Скачать по root hash", "Download by root hash")}</strong>
+        <span>{t("Проверим манифест и начнём передачу", "We will verify the manifest and start the transfer")}</span>
       </div>
       <label className="download-input">
-        <span className="sr-only">Root hash контента</span>
+        <span className="sr-only">{t("Root hash контента", "Content root hash")}</span>
         <input
           value={value}
           onChange={(event) => onChange(event.target.value.trim())}
-          placeholder="Вставьте идентификатор контента"
+          placeholder={t("Вставьте идентификатор контента", "Paste the content identifier")}
           spellCheck={false}
         />
       </label>
       <button type="submit" className="secondary-button" disabled={value.length < 16}>
         <Download size={16} />
-        Скачать
+        {t("Скачать", "Download")}
       </button>
     </form>
   );
@@ -519,16 +528,24 @@ function HomeView({
   onDownload: (rootHash: string) => void;
   onCopy: (rootHash: string) => void;
 }) {
+  const { locale } = useLanguage();
+  const t = useTranslation();
   const [favorite, setFavorite] = useState(false);
   const featured = files.find((file) => file.role === "seeding") ?? files[0];
   const recent = files.slice(0, 4);
   const featuredName = featured?.name.replace(/\.[^.]+$/, "").replaceAll("_", " ") ?? "Growl";
   const description = featuredName === "PEAK"
-    ? "PEAK is a co-op climbing game where the slightest mistake can cost your life. Alone or with a group, your only hope of rescue is to scale the mountain at its center. Do you have what it takes to reach the PEAK?"
-    : "Откройте проверенную раздачу, продолжите загрузку или поделитесь контентом с другими участниками сети.";
+    ? t(
+      "PEAK — кооперативная игра о скалолазании, где малейшая ошибка может стоить жизни. В одиночку или с командой вам нужно покорить вершину в центре острова. Сможете добраться до PEAK?",
+      "PEAK is a co-op climbing game where the slightest mistake can cost your life. Alone or with a group, your only hope of rescue is to scale the mountain at its center. Do you have what it takes to reach the PEAK?",
+    )
+    : t(
+      "Откройте проверенную раздачу, продолжите загрузку или поделитесь контентом с другими участниками сети.",
+      "Open a verified transfer, resume a download, or share content with other network members.",
+    );
 
   if (!featured) {
-    return <div className="home-empty"><EmptyState title="Добавьте первое обновление" copy="Опубликуйте файл, чтобы начать раздачу и получать бонусы." /></div>;
+    return <div className="home-empty"><EmptyState title={t("Добавьте первое обновление", "Add your first update")} copy={t("Опубликуйте файл, чтобы начать раздачу и получать бонусы.", "Publish a file to start seeding and earning bonuses.")} /></div>;
   }
 
   return (
@@ -537,11 +554,14 @@ function HomeView({
       <div className="home-stage-shade" aria-hidden="true" />
 
       <header className="home-topline">
-        <span className="home-network"><Share2 size={16} /><span>{peers.length} узлов в сети</span><i /></span>
-        <button type="button" className="home-profile" onClick={() => onNavigate("profile")}>
-          <span><strong>Ваш узел</strong><small>{profile?.bonusBalance.toLocaleString("ru-RU") ?? 0} бонусов</small></span>
-          <span className="home-profile-avatar"><CircleUserRound size={21} /></span>
-        </button>
+        <span className="home-network"><Share2 size={16} /><span>{t(`${peers.length} узлов в сети`, `${peers.length} peers online`)}</span><i /></span>
+        <div className="home-topline-actions">
+          <LanguageToggle />
+          <button type="button" className="home-profile" onClick={() => onNavigate("profile")}>
+            <span><strong>{t("Ваш узел", "Your node")}</strong><small>{profile?.bonusBalance.toLocaleString(locale) ?? 0} {t("бонусов", "bonuses")}</small></span>
+            <span className="home-profile-avatar"><CircleUserRound size={21} /></span>
+          </button>
+        </div>
       </header>
 
       <div className="home-stage-body">
@@ -555,7 +575,7 @@ function HomeView({
               onClick={() => featured.role === "downloading" ? onDownload(featured.rootHash) : onNavigate("library")}
             >
               <Play size={16} fill="currentColor" />
-              {featured.role === "downloading" ? "Продолжить" : "Играть"}
+              {featured.role === "downloading" ? t("Продолжить", "Resume") : t("Играть", "Play")}
             </button>
             <button
               type="button"
@@ -564,12 +584,12 @@ function HomeView({
               onClick={() => setFavorite((value) => !value)}
             >
               <Heart size={16} fill={favorite ? "currentColor" : "none"} />
-              {favorite ? "В избранном" : "В избранное"}
+              {favorite ? t("В избранном", "Saved") : t("В избранное", "Save")}
             </button>
           </div>
         </div>
 
-        <aside className="home-discover" aria-label="Из вашей библиотеки">
+        <aside className="home-discover" aria-label={t("Из вашей библиотеки", "From your library")}>
           <div className="home-discovery-list">
             {recent.map((file) => {
               const artwork = HOME_ARTWORK[file.name.toLowerCase()];
@@ -580,11 +600,11 @@ function HomeView({
                   className="home-discovery-card"
                   key={file.rootHash}
                   onClick={() => file.role === "downloading" ? onDownload(file.rootHash) : onCopy(file.rootHash)}
-                  title={file.role === "downloading" ? `Продолжить загрузку ${file.name}` : `Копировать root hash ${file.name}`}
+                  title={file.role === "downloading" ? t(`Продолжить загрузку ${file.name}`, `Resume downloading ${file.name}`) : t(`Копировать root hash ${file.name}`, `Copy root hash for ${file.name}`)}
                 >
                   {artwork ? <img src={artwork} alt="" /> : <span className="home-discovery-fallback"><FileBox size={26} /></span>}
                   <span className="home-discovery-copy">
-                    <small>{file.role === "downloading" ? `${progress}% загружено` : "Готово к раздаче"}</small>
+                    <small>{file.role === "downloading" ? t(`${progress}% загружено`, `${progress}% downloaded`) : t("Готово к раздаче", "Ready to seed")}</small>
                     <strong>{file.name}</strong>
                     <span>{formatSize(file.size)}</span>
                   </span>
@@ -594,12 +614,12 @@ function HomeView({
             })}
           </div>
           <button type="button" className="home-discover-more" onClick={() => onNavigate("library")}>
-            Смотреть все <ChevronRight size={15} />
+            {t("Смотреть все", "View all")} <ChevronRight size={15} />
           </button>
         </aside>
       </div>
 
-      <button type="button" className="home-scroll" onClick={() => onNavigate("library")} aria-label="Открыть библиотеку">
+      <button type="button" className="home-scroll" onClick={() => onNavigate("library")} aria-label={t("Открыть библиотеку", "Open library")}>
         <ChevronDown size={18} />
       </button>
     </section>
@@ -623,30 +643,31 @@ function LibraryView({
   onDownload: (rootHash: string) => void;
   onCopy: (rootHash: string) => void;
 }) {
+  const t = useTranslation();
   return (
     <>
       <div className="page-heading">
         <div>
-          <h1>Библиотека</h1>
-          <p>Ваши файлы, обновления и активные раздачи</p>
+          <h1>{t("Библиотека", "Library")}</h1>
+          <p>{t("Ваши файлы, обновления и активные раздачи", "Your files, updates, and active transfers")}</p>
         </div>
-        <span className="quiet-stat">{files.length} файлов</span>
+        <span className="quiet-stat">{t(`${files.length} файлов`, `${files.length} files`)}</span>
       </div>
       <DownloadForm value={downloadHash} onChange={onDownloadHash} onDownload={onDownload} />
-      <div className="filter-tabs" aria-label="Фильтр файлов">
+      <div className="filter-tabs" aria-label={t("Фильтр файлов", "File filter")}>
         {([
-          ["all", "Все"],
-          ["seeding", "На раздаче"],
-          ["downloading", "Скачивания"],
+          ["all", t("Все", "All")],
+          ["seeding", t("На раздаче", "Seeding")],
+          ["downloading", t("Скачивания", "Downloads")],
         ] as [FileFilter, string][]).map(([id, label]) => (
           <button type="button" key={id} className={filter === id ? "active" : ""} onClick={() => onFilter(id)}>
             {label}
           </button>
         ))}
       </div>
-      <section className="file-list" aria-label="Файлы">
+      <section className="file-list" aria-label={t("Файлы", "Files")}>
         {files.length === 0 ? (
-          <EmptyState title="Здесь пока пусто" copy="Опубликуйте файл или измените параметры поиска." />
+          <EmptyState title={t("Здесь пока пусто", "Nothing here yet")} copy={t("Опубликуйте файл или измените параметры поиска.", "Publish a file or change your search settings.")} />
         ) : (
           files.map((file) => <FileRow key={file.rootHash} file={file} onDownload={onDownload} onCopy={onCopy} />)
         )}
@@ -668,6 +689,7 @@ function TransfersView({
   onDownload: (rootHash: string) => void;
   onCopy: (rootHash: string) => void;
 }) {
+  const t = useTranslation();
   const active = files.filter((file) => file.role === "downloading");
   const average = active.length
     ? Math.round(active.reduce((sum, file) => sum + progressOf(file), 0) / active.length)
@@ -676,25 +698,25 @@ function TransfersView({
     <>
       <div className="page-heading">
         <div>
-          <h1>Передачи</h1>
-          <p>Прогресс скачивания и проверка частей</p>
+          <h1>{t("Передачи", "Transfers")}</h1>
+          <p>{t("Прогресс скачивания и проверка частей", "Download progress and chunk verification")}</p>
         </div>
-        <span className="quiet-stat">{active.length} активных</span>
+        <span className="quiet-stat">{t(`${active.length} активных`, `${active.length} active`)}</span>
       </div>
       <div className="transfer-summary">
         <div>
-          <span>Общий прогресс</span>
+          <span>{t("Общий прогресс", "Overall progress")}</span>
           <strong>{average}%</strong>
         </div>
         <div className="summary-track" aria-hidden="true">
           <span style={{ transform: `scaleX(${average / 100})` }} />
         </div>
-        <p>Каждая часть проверяется по SHA-256 до подписания квитанции.</p>
+        <p>{t("Каждая часть проверяется по SHA-256 до подписания квитанции.", "Every chunk is SHA-256 verified before its receipt is signed.")}</p>
       </div>
       <DownloadForm value={downloadHash} onChange={onDownloadHash} onDownload={onDownload} />
-      <section className="file-list" aria-label="Активные передачи">
+      <section className="file-list" aria-label={t("Активные передачи", "Active transfers")}>
         {active.length === 0 ? (
-          <EmptyState title="Нет активных передач" copy="Вставьте root hash выше, чтобы начать скачивание." />
+          <EmptyState title={t("Нет активных передач", "No active transfers")} copy={t("Вставьте root hash выше, чтобы начать скачивание.", "Paste a root hash above to start downloading.")} />
         ) : (
           active.map((file) => <FileRow key={file.rootHash} file={file} onDownload={onDownload} onCopy={onCopy} />)
         )}
@@ -724,16 +746,18 @@ function ProfileView({
   onOpenPayments: () => void;
   onLogout: () => void;
 }) {
+  const { locale } = useLanguage();
+  const t = useTranslation();
   return (
     <>
       <div className="page-heading">
         <div>
-          <h1>Профиль сидера</h1>
-          <p>Награды и подтверждённый вклад в сеть</p>
+          <h1>{t("Профиль сидера", "Seeder profile")}</h1>
+          <p>{t("Награды и подтверждённый вклад в сеть", "Rewards and your verified contribution to the network")}</p>
         </div>
         <div className="profile-badges">
-          {profile?.isNewcomer && <span className="rank-chip newcomer-chip"><ShieldCheck size={16} /> Новичок · есть exploration-слоты</span>}
-          {profile?.rank && <span className="rank-chip"><Medal size={16} /> Место {profile.rank}</span>}
+          {profile?.isNewcomer && <span className="rank-chip newcomer-chip"><ShieldCheck size={16} /> {t("Новичок · есть exploration-слоты", "Newcomer · exploration slots available")}</span>}
+          {profile?.rank && <span className="rank-chip"><Medal size={16} /> {t(`Место ${profile.rank}`, `Rank ${profile.rank}`)}</span>}
         </div>
       </div>
       {profile && (
@@ -742,70 +766,70 @@ function ProfileView({
             <div className="profile-identity">
               <span className="profile-avatar"><CircleUserRound size={28} /></span>
               <div>
-                <strong>Текущий узел</strong>
+                <strong>{t("Текущий узел", "Current node")}</strong>
                 <span title={profile.peer}>{shortPeer(profile.peer, 14, 10)}</span>
               </div>
             </div>
             <div className="profile-bonus">
-              <span>Бонусный баланс</span>
-              <strong>{profile.bonusBalance.toLocaleString("ru-RU")}</strong>
-              <small>+{profile.todayBonus} сегодня</small>
+              <span>{t("Бонусный баланс", "Bonus balance")}</span>
+              <strong>{profile.bonusBalance.toLocaleString(locale)}</strong>
+              <small>{t(`+${profile.todayBonus} сегодня`, `+${profile.todayBonus} today`)}</small>
             </div>
             <div className="profile-metrics">
-              <div><span>Рейтинг сидера</span><strong>{profile.rating}<small> / 1000</small></strong><small>Надёжность {profile.successRate}% · доступность {profile.availability}%</small></div>
-              <div><span>Подтверждено</span><strong>{formatSize(profile.confirmedBytes)}</strong><small>{formatSize(profile.todayBytes)} сегодня</small></div>
+              <div><span>{t("Рейтинг сидера", "Seeder rating")}</span><strong>{profile.rating}<small> / 1000</small></strong><small>{t(`Надёжность ${profile.successRate}% · доступность ${profile.availability}%`, `Reliability ${profile.successRate}% · availability ${profile.availability}%`)}</small></div>
+              <div><span>{t("Подтверждено", "Verified")}</span><strong>{formatSize(profile.confirmedBytes)}</strong><small>{t(`${formatSize(profile.todayBytes)} сегодня`, `${formatSize(profile.todayBytes)} today`)}</small></div>
             </div>
           </section>
-          <section className="reputation-details" aria-label="Компоненты рейтинга">
-            <div><span>Успешные передачи</span><strong>{profile.successRate}%</strong><small>{profile.failedTransfers} ошибок · {profile.interruptedTransfers} прервано</small></div>
-            <div><span>Средняя скорость</span><strong>{formatSize(profile.speedBps)}/с</strong><small>По подтверждённым частям</small></div>
-            <div><span>Завершённые раздачи</span><strong>{profile.completedSeeds}</strong><small>Без учёта повторов</small></div>
-            <div><span>Полезность для сети</span><strong>{profile.uniqueDownloaders}</strong><small>Уникальных получателей</small></div>
+          <section className="reputation-details" aria-label={t("Компоненты рейтинга", "Rating components")}>
+            <div><span>{t("Успешные передачи", "Successful transfers")}</span><strong>{profile.successRate}%</strong><small>{t(`${profile.failedTransfers} ошибок · ${profile.interruptedTransfers} прервано`, `${profile.failedTransfers} failed · ${profile.interruptedTransfers} interrupted`)}</small></div>
+            <div><span>{t("Средняя скорость", "Average speed")}</span><strong>{formatSize(profile.speedBps)}/s</strong><small>{t("По подтверждённым частям", "Across verified chunks")}</small></div>
+            <div><span>{t("Завершённые раздачи", "Completed seeds")}</span><strong>{profile.completedSeeds}</strong><small>{t("Без учёта повторов", "Excluding repeats")}</small></div>
+            <div><span>{t("Полезность для сети", "Network utility")}</span><strong>{profile.uniqueDownloaders}</strong><small>{t("Уникальных получателей", "Unique downloaders")}</small></div>
           </section>
         </>
       )}
       <section className="wallet-section web3-profile-section">
         <div className="section-heading">
-          <div><h2>Единая Web3-идентичность</h2><p>Один профиль · адресов: {walletProfile.wallets.length} · {demo ? "локальные демо-данные без подписей" : "отдельная подпись для каждого"}</p></div>
-          <button type="button" className="text-button" onClick={onLogout}>Выйти</button>
+          <div><h2>{t("Единая Web3-идентичность", "Unified Web3 identity")}</h2><p>{t(`Один профиль · адресов: ${walletProfile.wallets.length} · ${demo ? "локальные демо-данные без подписей" : "отдельная подпись для каждого"}`, `One profile · ${walletProfile.wallets.length} addresses · ${demo ? "local demo data without signatures" : "a separate signature for each"}`)}</p></div>
+          <button type="button" className="text-button" onClick={onLogout}>{t("Выйти", "Log out")}</button>
         </div>
         <div className="profile-identity-meta">
-          <span>Профиль <b title={walletProfile.id}>{shortPeer(walletProfile.id, 8, 6)}</b></span>
-          <button type="button" className="text-button" onClick={onOpenPayments}>Покупки и лицензии <ChevronRight size={14} /></button>
+          <span>{t("Профиль", "Profile")} <b title={walletProfile.id}>{shortPeer(walletProfile.id, 8, 6)}</b></span>
+          <button type="button" className="text-button" onClick={onOpenPayments}>{t("Покупки и лицензии", "Purchases and licenses")} <ChevronRight size={14} /></button>
         </div>
         <ul className="linked-wallet-list">
           {walletProfile.wallets.map((wallet) => (
             <li key={`${wallet.network}:${wallet.address}`}>
               <span className="linked-wallet-icon"><Wallet size={17} /></span>
-              <div><strong>{wallet.network === "evm" ? "EVM · доступен для Base" : "TON"}</strong><span title={wallet.address}>{shortPeer(wallet.address, 14, 10)}</span></div>
-              <small>{wallet.network === "evm" ? `Подпись · chain ${wallet.chainId}` : wallet.chainId === -239 ? "Mainnet" : "Testnet"}</small>
-              <Check size={16} aria-label={demo ? "Демо-адрес" : "Владение подтверждено"} />
+              <div><strong>{wallet.network === "evm" ? t("EVM · доступен для Base", "EVM · available for Base") : "TON"}</strong><span title={wallet.address}>{shortPeer(wallet.address, 14, 10)}</span></div>
+              <small>{wallet.network === "evm" ? t(`Подпись · chain ${wallet.chainId}`, `Signed · chain ${wallet.chainId}`) : wallet.chainId === -239 ? "Mainnet" : "Testnet"}</small>
+              <Check size={16} aria-label={demo ? t("Демо-адрес", "Demo address") : t("Владение подтверждено", "Ownership verified")} />
             </li>
           ))}
         </ul>
         <div className="linked-wallet-actions">
-          <button type="button" className="secondary-button" disabled={linking !== null} onClick={() => onLinkWallet("evm")}><Plus size={15} /> {linking === "evm" ? "Ожидаем подпись…" : "Добавить EVM"}</button>
-          <button type="button" className="secondary-button" disabled={linking !== null} onClick={() => onLinkWallet("ton")}><Plus size={15} /> {linking === "ton" ? "Ожидаем подпись…" : "Добавить TON"}</button>
+          <button type="button" className="secondary-button" disabled={linking !== null} onClick={() => onLinkWallet("evm")}><Plus size={15} /> {linking === "evm" ? t("Ожидаем подпись…", "Awaiting signature…") : t("Добавить EVM", "Add EVM")}</button>
+          <button type="button" className="secondary-button" disabled={linking !== null} onClick={() => onLinkWallet("ton")}><Plus size={15} /> {linking === "ton" ? t("Ожидаем подпись…", "Awaiting signature…") : t("Добавить TON", "Add TON")}</button>
         </div>
-        <p className="wallet-security-note"><ShieldCheck size={15} /> Авторизация не равна оплате: сеть и адрес плательщика выбираются отдельно при создании счёта.</p>
+        <p className="wallet-security-note"><ShieldCheck size={15} /> {t("Авторизация не равна оплате: сеть и адрес плательщика выбираются отдельно при создании счёта.", "Authentication is not payment: the network and payer address are selected separately when creating an invoice.")}</p>
       </section>
       <WalletBalances profile={walletProfile} demo={demo} />
       <section className="reward-rules">
-        <div><Coins size={20} /><strong>1 бонус</strong><span>за 1 МиБ полезной передачи</span></div>
-        <div><Medal size={20} /><strong>1 очко</strong><span>за 16 МиБ подтверждённых данных</span></div>
-        <div><ShieldCheck size={20} /><strong>Без накруток</strong><span>суточные лимиты и Ed25519-квитанции</span></div>
+        <div><Coins size={20} /><strong>{t("1 бонус", "1 bonus")}</strong><span>{t("за 1 МиБ полезной передачи", "per 1 MiB of useful transfer")}</span></div>
+        <div><Medal size={20} /><strong>{t("1 очко", "1 point")}</strong><span>{t("за 16 МиБ подтверждённых данных", "per 16 MiB of verified data")}</span></div>
+        <div><ShieldCheck size={20} /><strong>{t("Без накруток", "No manipulation")}</strong><span>{t("суточные лимиты и Ed25519-квитанции", "daily limits and Ed25519 receipts")}</span></div>
       </section>
       <section className="wallet-section">
         <div className="section-heading">
-          <div><h2>Тестовый баланс</h2><p>Отдельный баланс экономики этапа 2</p></div>
+          <div><h2>{t("Тестовый баланс", "Test balance")}</h2><p>{t("Отдельный баланс экономики этапа 2", "Separate phase 2 economy balance")}</p></div>
           <button type="button" className="secondary-button" onClick={onFaucet}><Plus size={16} /> 1000</button>
         </div>
         {balances.length === 0 ? (
-          <EmptyState title="Баланс пуст" copy="Используйте faucet для получения тестовых единиц." />
+          <EmptyState title={t("Баланс пуст", "Balance is empty")} copy={t("Используйте faucet для получения тестовых единиц.", "Use the faucet to receive test units.")} />
         ) : (
           <ul className="balance-list">
             {balances.map(([account, balance]) => (
-              <li key={account}><Wallet size={17} /><span title={account}>{shortPeer(account, 12, 8)}</span><strong>{balance.toLocaleString("ru-RU")}</strong></li>
+              <li key={account}><Wallet size={17} /><span title={account}>{shortPeer(account, 12, 8)}</span><strong>{balance.toLocaleString(locale)}</strong></li>
             ))}
           </ul>
         )}
@@ -821,31 +845,32 @@ function RatingView({
   leaderboard: LeaderboardEntry[];
   profile: SeederProfile | null;
 }) {
+  const t = useTranslation();
   return (
     <>
       <div className="page-heading">
         <div>
-          <h1>Рейтинг сидеров</h1>
-          <p>Надёжность, активность и подтверждённая польза для сети</p>
+          <h1>{t("Рейтинг сидеров", "Seeder leaderboard")}</h1>
+          <p>{t("Надёжность, активность и подтверждённая польза для сети", "Reliability, activity, and verified network utility")}</p>
         </div>
-        <span className="quiet-stat">{leaderboard.length} участников</span>
+        <span className="quiet-stat">{t(`${leaderboard.length} участников`, `${leaderboard.length} participants`)}</span>
       </div>
-      <div className="rating-head" aria-hidden="true"><span>Место и сидер</span><span>Надёжность</span><span>Доступность</span><span>Рейтинг</span></div>
-      <section className="rating-list" aria-label="Локальный рейтинг">
+      <div className="rating-head" aria-hidden="true"><span>{t("Место и сидер", "Rank and seeder")}</span><span>{t("Надёжность", "Reliability")}</span><span>{t("Доступность", "Availability")}</span><span>{t("Рейтинг", "Rating")}</span></div>
+      <section className="rating-list" aria-label={t("Локальный рейтинг", "Local leaderboard")}>
         {leaderboard.length === 0 ? (
-          <EmptyState title="Рейтинг пока пуст" copy="Первые проверенные передачи добавят участников." />
+          <EmptyState title={t("Рейтинг пока пуст", "The leaderboard is empty")} copy={t("Первые проверенные передачи добавят участников.", "The first verified transfers will add participants.")} />
         ) : (
           leaderboard.map((row) => (
             <article key={row.peer} className={row.peer === profile?.peer ? "rating-row current" : "rating-row"}>
-              <div className="rating-peer"><span className="rank-number">{row.rank}</span><span className="mini-avatar"><CircleUserRound size={19} /></span><div><strong>{shortPeer(row.peer)}</strong><small>{row.peer === profile?.peer ? "Ваш узел" : row.isNewcomer ? "Новичок · exploration" : `${row.completedSeeds} завершённых раздач`}</small></div></div>
+              <div className="rating-peer"><span className="rank-number">{row.rank}</span><span className="mini-avatar"><CircleUserRound size={19} /></span><div><strong>{shortPeer(row.peer)}</strong><small>{row.peer === profile?.peer ? t("Ваш узел", "Your node") : row.isNewcomer ? t("Новичок · exploration", "Newcomer · exploration") : t(`${row.completedSeeds} завершённых раздач`, `${row.completedSeeds} completed seeds`)}</small></div></div>
               <span className="rating-metric"><strong>{row.successRate}%</strong><small>{formatSize(row.confirmedBytes)}</small></span>
-              <span className="rating-metric"><strong>{row.availability}%</strong><small>{formatSize(row.speedBps)}/с</small></span>
-              <div className="reputation-cell"><strong>{row.rating}</strong><small>из 1000</small><span><i style={{ transform: `scaleX(${row.rating / 1000})` }} /></span></div>
+              <span className="rating-metric"><strong>{row.availability}%</strong><small>{formatSize(row.speedBps)}/s</small></span>
+              <div className="reputation-cell"><strong>{row.rating}</strong><small>{t("из 1000", "of 1000")}</small><span><i style={{ transform: `scaleX(${row.rating / 1000})` }} /></span></div>
             </article>
           ))
         )}
       </section>
-      <p className="rating-note"><ShieldCheck size={15} /> Надёжные узлы получают приоритет. Каждый четвёртый слот резервируется для новичков с ротацией кандидатов.</p>
+      <p className="rating-note"><ShieldCheck size={15} /> {t("Надёжные узлы получают приоритет. Каждый четвёртый слот резервируется для новичков с ротацией кандидатов.", "Reliable nodes get priority. Every fourth slot is reserved for newcomers with candidate rotation.")}</p>
     </>
   );
 }
@@ -861,40 +886,42 @@ function RightRail({
   profile: SeederProfile | null;
   onProfile: () => void;
 }) {
+  const { locale } = useLanguage();
+  const t = useTranslation();
   const current = files.find((file) => file.role === "downloading");
   return (
     <aside className="right-rail">
       <section className="rail-section network-panel">
-        <div className="rail-heading"><div><Network size={19} /><h2>Сеть</h2></div><span className="online-dot" /></div>
-        <p>{peers.length} узлов доступно</p>
+        <div className="rail-heading"><div><Network size={19} /><h2>{t("Сеть", "Network")}</h2></div><span className="online-dot" /></div>
+        <p>{t(`${peers.length} узлов доступно`, `${peers.length} peers available`)}</p>
         <ul className="peer-list">
           {peers.slice(0, 4).map((peer) => (
             <li key={peer}><span className="peer-dot" /><span title={peer}>{shortPeer(peer, 10, 5)}</span><Check size={14} /></li>
           ))}
         </ul>
-        {peers.length === 0 && <p className="rail-empty">Ожидаем обнаружение узлов…</p>}
+        {peers.length === 0 && <p className="rail-empty">{t("Ожидаем обнаружение узлов…", "Waiting for peers to be discovered…")}</p>}
         <div className="network-foot"><Users size={15} /><span>mDNS + Kademlia DHT</span></div>
       </section>
       <section className="rail-section current-transfer">
-        <div className="rail-heading"><div><Download size={18} /><h2>Текущая передача</h2></div></div>
+        <div className="rail-heading"><div><Download size={18} /><h2>{t("Текущая передача", "Current transfer")}</h2></div></div>
         {current ? (
           <>
             <strong>{current.name}</strong>
             <div className="rail-transfer-line"><span>{progressOf(current)}%</span><span>{formatSize(current.size)}</span></div>
             <div className="file-progress"><span style={{ transform: `scaleX(${progressOf(current) / 100})` }} /></div>
-            <small>{current.chunksHave} из {current.chunksTotal} частей</small>
+            <small>{t(`${current.chunksHave} из ${current.chunksTotal} частей`, `${current.chunksHave} of ${current.chunksTotal} chunks`)}</small>
           </>
         ) : (
-          <p className="rail-empty">Все скачивания завершены.</p>
+          <p className="rail-empty">{t("Все скачивания завершены.", "All downloads are complete.")}</p>
         )}
       </section>
       <section className="rail-section rail-bonus">
-        <div className="rail-heading"><div><Coins size={19} /><h2>Бонусы</h2></div></div>
-        <strong className="rail-bonus-value">{profile?.bonusBalance.toLocaleString("ru-RU") ?? 0}</strong>
-        <span>бонусов на балансе</span>
-        <button type="button" onClick={onProfile}>Открыть профиль <ChevronRight size={16} /></button>
+        <div className="rail-heading"><div><Coins size={19} /><h2>{t("Бонусы", "Bonuses")}</h2></div></div>
+        <strong className="rail-bonus-value">{profile?.bonusBalance.toLocaleString(locale) ?? 0}</strong>
+        <span>{t("бонусов на балансе", "bonuses on balance")}</span>
+        <button type="button" onClick={onProfile}>{t("Открыть профиль", "Open profile")} <ChevronRight size={16} /></button>
       </section>
-      <div className="rail-proof"><ShieldCheck size={17} /><span>Награды начисляются только за проверенные данные</span></div>
+      <div className="rail-proof"><ShieldCheck size={17} /><span>{t("Награды начисляются только за проверенные данные", "Rewards are granted only for verified data")}</span></div>
     </aside>
   );
 }
@@ -910,6 +937,7 @@ function GrowlApp({
   onWalletProfile: (profile: Web3Profile) => void;
   onLogout: () => void;
 }) {
+  const t = useTranslation();
   const backendRef = useRef<Backend | null>(null);
   const [files, setFiles] = useState<FileInfo[]>([]);
   const [peerList, setPeerList] = useState<string[]>([]);
@@ -941,9 +969,9 @@ function GrowlApp({
       setProfile(nextProfile);
       setLeaderboard(nextLeaderboard);
     } catch (error) {
-      setNotice(`Не удалось обновить данные: ${String(error)}`);
+      setNotice(t(`Не удалось обновить данные: ${String(error)}`, `Could not refresh data: ${String(error)}`));
     }
-  }, []);
+  }, [t]);
 
   useEffect(() => {
     let timer: number | undefined;
@@ -955,9 +983,9 @@ function GrowlApp({
       backend.onProgress(() => void refresh());
       backend.onDownloadComplete((event) => {
         const settlement = event.web3Confirmations + event.web3ConfirmationFailures > 0
-          ? ` · подтверждений ${event.web3Confirmations}, ошибок ${event.web3ConfirmationFailures}`
+          ? t(` · подтверждений ${event.web3Confirmations}, ошибок ${event.web3ConfirmationFailures}`, ` · ${event.web3Confirmations} confirmations, ${event.web3ConfirmationFailures} failures`)
           : "";
-        setNotice(`Скачано: ${event.path.split("/").pop()} · по сети ${formatSize(event.bytesFetched)}${settlement}`);
+        setNotice(t(`Скачано: ${event.path.split("/").pop()} · по сети ${formatSize(event.bytesFetched)}${settlement}`, `Downloaded: ${event.path.split("/").pop()} · ${formatSize(event.bytesFetched)} over the network${settlement}`));
         void refresh();
       });
       backend.onPeerChange(() => void refresh());
@@ -985,14 +1013,14 @@ function GrowlApp({
     try {
       const info = await backend.publishWithDialog();
       if (info) {
-        setNotice(`Опубликовано: ${info.name}`);
+        setNotice(t(`Опубликовано: ${info.name}`, `Published: ${info.name}`));
         setActiveView("library");
         await refresh();
       } else if (!isTauri) {
-        setNotice("Выбор локального файла доступен в десктоп-приложении. Сейчас показаны демо-данные.");
+        setNotice(t("Выбор локального файла доступен в десктоп-приложении. Сейчас показаны демо-данные.", "Local file selection is available in the desktop app. Demo data is currently shown."));
       }
     } catch (error) {
-      setNotice(`Ошибка публикации: ${String(error)}`);
+      setNotice(t(`Ошибка публикации: ${String(error)}`, `Publishing error: ${String(error)}`));
     }
   };
 
@@ -1000,40 +1028,40 @@ function GrowlApp({
     const backend = backendRef.current;
     if (!backend) return;
     if (rootHash.length < 16) {
-      setNotice("Введите root hash длиной не менее 16 символов.");
+      setNotice(t("Введите root hash длиной не менее 16 символов.", "Enter a root hash at least 16 characters long."));
       return;
     }
     try {
       await backend.download(rootHash);
-      setNotice(`Передача началась: ${rootHash.slice(0, 12)}…`);
+      setNotice(t(`Передача началась: ${rootHash.slice(0, 12)}…`, `Transfer started: ${rootHash.slice(0, 12)}…`));
       setDownloadHash("");
       setActiveView("transfers");
       await refresh();
     } catch (error) {
-      setNotice(`Ошибка скачивания: ${String(error)}`);
+      setNotice(t(`Ошибка скачивания: ${String(error)}`, `Download error: ${String(error)}`));
     }
   };
 
   const startPurchasedDownload = async (rootHash: string, purchaseId: string) => {
     const backend = backendRef.current;
     if (!backend || !authToken) {
-      setNotice("Войдите с подтверждённым кошельком перед скачиванием покупки.");
+      setNotice(t("Войдите с подтверждённым кошельком перед скачиванием покупки.", "Sign in with a verified wallet before downloading a purchase."));
       return;
     }
     try {
       await backend.downloadPurchased(rootHash, authToken, purchaseId);
-      setNotice("Передача началась. Подтверждения сидеров будут автоматически добавлены в очередь выплат.");
+      setNotice(t("Передача началась. Подтверждения сидеров будут автоматически добавлены в очередь выплат.", "Transfer started. Seeder confirmations will be added to the payout queue automatically."));
       setActiveView("transfers");
       await refresh();
     } catch (error) {
-      setNotice(`Ошибка скачивания покупки: ${String(error)}`);
+      setNotice(t(`Ошибка скачивания покупки: ${String(error)}`, `Purchase download error: ${String(error)}`));
     }
   };
 
   const copyHash = async (rootHash: string) => {
     try {
       await navigator.clipboard.writeText(rootHash);
-      setNotice("Root hash скопирован в буфер обмена.");
+      setNotice(t("Root hash скопирован в буфер обмена.", "Root hash copied to clipboard."));
     } catch {
       setNotice(`Root hash: ${rootHash}`);
     }
@@ -1044,10 +1072,10 @@ function GrowlApp({
     if (!backend) return;
     try {
       const balance = await backend.faucet();
-      setNotice(`Получено 1000 тестовых единиц. Баланс: ${balance}`);
+      setNotice(t(`Получено 1000 тестовых единиц. Баланс: ${balance}`, `Received 1,000 test units. Balance: ${balance}`));
       await refresh();
     } catch (error) {
-      setNotice(`Ошибка faucet: ${String(error)}`);
+      setNotice(t(`Ошибка faucet: ${String(error)}`, `Faucet error: ${String(error)}`));
     }
   };
 
@@ -1066,7 +1094,7 @@ function GrowlApp({
             createdAtMs: now, lastVerifiedMs: now,
           }],
         });
-        setNotice("Демо-адрес добавлен локально. Подпись и блокчейн-проверка не выполнялись.");
+        setNotice(t("Демо-адрес добавлен локально. Подпись и блокчейн-проверка не выполнялись.", "Demo address added locally. No signature or blockchain verification was performed."));
         return;
       }
       const { connectEvm, connectTon } = await import("./walletAuth");
@@ -1074,9 +1102,9 @@ function GrowlApp({
         ? await connectEvm(authToken)
         : await connectTon(authToken);
       onWalletProfile(outcome.profile);
-      setNotice("Кошелёк подтверждён подписью и привязан к профилю.");
+      setNotice(t("Кошелёк подтверждён подписью и привязан к профилю.", "Wallet verified by signature and linked to your profile."));
     } catch (error) {
-      setNotice(`Не удалось привязать кошелёк: ${String(error)}`);
+      setNotice(t(`Не удалось привязать кошелёк: ${String(error)}`, `Could not link wallet: ${String(error)}`));
     } finally {
       setLinking(null);
     }
@@ -1095,17 +1123,18 @@ function GrowlApp({
           <header className="topbar">
             <label className="search-box">
               <Search size={18} aria-hidden="true" />
-              <span className="sr-only">Поиск по библиотеке</span>
-              <input value={search} onChange={(event) => changeSearch(event.target.value)} placeholder="Поиск файлов и root hash…" />
-              {search && <button type="button" onClick={() => setSearch("")} aria-label="Очистить поиск"><X size={16} /></button>}
+              <span className="sr-only">{t("Поиск по библиотеке", "Search library")}</span>
+              <input value={search} onChange={(event) => changeSearch(event.target.value)} placeholder={t("Поиск файлов и root hash…", "Search files and root hash…")} />
+              {search && <button type="button" onClick={() => setSearch("")} aria-label={t("Очистить поиск", "Clear search")}><X size={16} /></button>}
             </label>
             <div className="topbar-actions">
-              <span className="network-status"><i />{peerList.length} пиров</span>
-              <button type="button" className="profile-shortcut" onClick={() => setActiveView("profile")} aria-label="Открыть профиль">
+              <span className="network-status"><i />{t(`${peerList.length} пиров`, `${peerList.length} peers`)}</span>
+              <button type="button" className="profile-shortcut" onClick={() => setActiveView("profile")} aria-label={t("Открыть профиль", "Open profile")}>
                 <CircleUserRound size={20} />
-                <span>{shortPeer(walletProfile.wallets[0]?.address ?? profile?.peer ?? "Кошелёк", 6, 4)}</span>
+                <span>{shortPeer(walletProfile.wallets[0]?.address ?? profile?.peer ?? t("Кошелёк", "Wallet"), 6, 4)}</span>
               </button>
-              <button type="button" className="primary-button" onClick={publish}><FileUp size={17} /><span>Добавить файл</span></button>
+              <LanguageToggle />
+              <button type="button" className="primary-button" onClick={publish}><FileUp size={17} /><span>{t("Добавить файл", "Add file")}</span></button>
             </div>
           </header>
         )}
@@ -1114,12 +1143,12 @@ function GrowlApp({
             {notice && (
               <div className="notice" role="status">
                 <span>{notice}</span>
-                <button type="button" onClick={() => setNotice(null)} aria-label="Закрыть уведомление"><X size={16} /></button>
+                <button type="button" onClick={() => setNotice(null)} aria-label={t("Закрыть уведомление", "Close notification")}><X size={16} /></button>
               </div>
             )}
             {activeView === "home" && <HomeView files={files} peers={peerList} profile={profile} onNavigate={setActiveView} onDownload={startDownload} onCopy={copyHash} />}
             {activeView === "library" && <LibraryView files={filteredFiles} filter={filter} onFilter={setFilter} downloadHash={downloadHash} onDownloadHash={setDownloadHash} onDownload={startDownload} onCopy={copyHash} />}
-            {activeView === "payments" && <Suspense fallback={<div className="empty-state"><Wallet size={26} /><h3>Загружаем платёжный модуль…</h3></div>}><PaymentsView authToken={authToken} walletProfile={walletProfile} files={files} demo={!isTauri} onNotice={setNotice} onDownload={(rootHash, purchaseId) => void startPurchasedDownload(rootHash, purchaseId)} /></Suspense>}
+            {activeView === "payments" && <Suspense fallback={<div className="empty-state"><Wallet size={26} /><h3>{t("Загружаем платёжный модуль…", "Loading payment module…")}</h3></div>}><PaymentsView authToken={authToken} walletProfile={walletProfile} files={files} demo={!isTauri} onNotice={setNotice} onDownload={(rootHash, purchaseId) => void startPurchasedDownload(rootHash, purchaseId)} /></Suspense>}
             {activeView === "transfers" && <TransfersView files={files} downloadHash={downloadHash} onDownloadHash={setDownloadHash} onDownload={startDownload} onCopy={copyHash} />}
             {activeView === "profile" && <ProfileView profile={profile} walletProfile={walletProfile} balances={balances} linking={linking} demo={!isTauri} onFaucet={mintFaucet} onLinkWallet={(network) => void linkWallet(network)} onOpenPayments={() => setActiveView("payments")} onLogout={onLogout} />}
             {activeView === "rating" && <RatingView leaderboard={leaderboard} profile={profile} />}
@@ -1137,6 +1166,7 @@ export { GrowlApp };
 const AUTH_TOKEN_KEY = "growl.web3.session";
 
 export default function App() {
+  const t = useTranslation();
   const [token, setToken] = useState<string | null>(() => localStorage.getItem(AUTH_TOKEN_KEY));
   const [walletProfile, setWalletProfile] = useState<Web3Profile | null>(null);
   const [restoring, setRestoring] = useState(Boolean(token));
@@ -1183,7 +1213,7 @@ export default function App() {
   };
 
   if (restoring) {
-    return <main className="auth-page session-loading"><Hexagon size={28} /><span>Проверяем локальную сессию…</span></main>;
+    return <main className="auth-page session-loading"><Hexagon size={28} /><span>{t("Проверяем локальную сессию…", "Restoring local session…")}</span></main>;
   }
   if (!token || !walletProfile) {
     return <AuthView onAuthenticated={authenticated} />;
