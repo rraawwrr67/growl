@@ -34,6 +34,7 @@ use crate::protocol::{
     GrowlRequest, GrowlResponse, IndexRequest, IndexResponse, IndexedProduct,
     INDEX_PROTOCOL_NAME, PROTOCOL_NAME,
 };
+use crate::peer_cache::PeerCache;
 use crate::PublishedProduct;
 
 /// Shared handle to the local store (rusqlite Connection is Send, not Sync).
@@ -60,6 +61,9 @@ impl SeederAccounts {
 /// How often we retry provider announcements that failed because the
 /// routing table was empty (e.g. node started before any peer was known).
 const REANNOUNCE_INTERVAL: Duration = Duration::from_secs(30);
+const PEER_CACHE_FLUSH_INTERVAL: Duration = Duration::from_secs(15);
+const MAX_DISCOVERED_RELAYS: usize = 8;
+const RELAY_HOP_PROTOCOL: &str = "/libp2p/circuit/relay/0.2.0/hop";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 10 * 1024 * 1024;
@@ -109,6 +113,9 @@ pub struct NodeConfig {
     /// Where the node identity (Ed25519 keypair) is persisted. Stable
     /// identity matters for the economy: receipts reference peer ids.
     pub identity_path: Option<PathBuf>,
+    /// Bounded address book used to rejoin the DHT after a restart. Cached
+    /// addresses are hints only; Noise and Identify still authenticate peers.
+    pub peer_cache_path: Option<PathBuf>,
 }
 
 /// Events the node surfaces to the UI/CLI layer.
@@ -144,6 +151,9 @@ enum Command {
     },
     ConnectedPeers {
         reply: oneshot::Sender<Vec<PeerId>>,
+    },
+    ListenAddresses {
+        reply: oneshot::Sender<Vec<Multiaddr>>,
     },
     StartProviding {
         root_hash: String,
@@ -201,6 +211,13 @@ impl Node {
         let bootstrap = config.bootstrap.clone();
         let relays = config.relays.clone();
         let mdns_enabled = config.mdns;
+        let peer_cache = match PeerCache::load(config.peer_cache_path.clone()) {
+            Ok(cache) => cache,
+            Err(error) => {
+                warn!("cannot restore peer cache: {error}; starting with configured peers");
+                PeerCache::empty(config.peer_cache_path.clone())
+            }
+        };
         let identity = load_or_generate_identity(config.identity_path.as_deref())?;
 
         let mut swarm = libp2p::SwarmBuilder::with_existing_identity(identity.clone())
@@ -289,11 +306,34 @@ impl Node {
 
         swarm.listen_on(format!("/ip4/0.0.0.0/tcp/{}", config.port).parse()?)?;
 
-        // Feed bootstrap peers into the DHT and AutoNAT, then boot it.
+        // A restart can use any recently observed peer as a bootstrap hint.
+        // No cached or configured address is treated as a trusted operator.
+        let cached_peers = peer_cache.entries();
+        let mut has_bootstrap_hints = !cached_peers.is_empty();
+        let mut pending_relays = HashMap::new();
+        for cached in cached_peers.iter().take(MAX_DISCOVERED_RELAYS * 4) {
+            let Ok(peer) = cached.peer.parse::<PeerId>() else {
+                continue;
+            };
+            for value in &cached.addresses {
+                if let Ok(address) = value.parse::<Multiaddr>() {
+                    swarm.behaviour_mut().kad.add_address(&peer, address);
+                }
+            }
+            if cached.relay && pending_relays.len() < MAX_DISCOVERED_RELAYS {
+                if let Some(address) = cached.addresses.first().and_then(|value| value.parse::<Multiaddr>().ok()) {
+                    swarm.behaviour_mut().autonat.add_server(peer, Some(address.clone()));
+                    pending_relays.insert(peer, address);
+                }
+            }
+        }
+
+        // Feed explicitly configured peers into the same distributed routing table.
         for addr_str in &bootstrap {
             match parse_bootstrap_addr(addr_str) {
                 Ok((peer, addr)) => {
                     info!("bootstrap peer: {peer} at {addr}");
+                    has_bootstrap_hints = true;
                     swarm.behaviour_mut().kad.add_address(&peer, addr.clone());
                     swarm.behaviour_mut().autonat.add_server(peer, Some(addr));
                 }
@@ -304,11 +344,11 @@ impl Node {
         // Reserve only after the direct relay connection is established. Starting
         // a reservation while Kademlia is dialing the same peer races two dials
         // and can close the relay listener before the reservation is sent.
-        let mut pending_relays = HashMap::new();
         for addr_str in &relays {
             let (relay_peer, relay_addr) = parse_bootstrap_addr(addr_str)
                 .map_err(|e| anyhow::anyhow!("invalid relay address {addr_str:?}: {e}"))?;
             info!("will request relay reservation from {relay_peer} at {relay_addr}");
+            has_bootstrap_hints = true;
             swarm
                 .behaviour_mut()
                 .kad
@@ -324,12 +364,13 @@ impl Node {
             let (indexer, address) = parse_bootstrap_addr(addr_str)
                 .map_err(|e| anyhow::anyhow!("invalid indexer address {addr_str:?}: {e}"))?;
             info!("independent indexer: {indexer} at {address}");
+            has_bootstrap_hints = true;
             swarm.add_peer_address(indexer, address.clone());
             swarm.behaviour_mut().kad.add_address(&indexer, address.clone());
             swarm.behaviour_mut().autonat.add_server(indexer, Some(address));
         }
 
-        if !bootstrap.is_empty() || !relays.is_empty() || !config.indexers.is_empty() {
+        if has_bootstrap_hints {
             if let Err(e) = swarm.behaviour_mut().kad.bootstrap() {
                 warn!("kad bootstrap failed: {e:?}");
             }
@@ -348,6 +389,7 @@ impl Node {
             cmd_rx,
             event_tx.clone(),
             pending_relays,
+            peer_cache,
         ));
 
         Ok(Node {
@@ -379,6 +421,14 @@ impl Node {
     pub async fn connected_peers(&self) -> Vec<PeerId> {
         let (tx, rx) = oneshot::channel();
         let _ = self.cmd_tx.send(Command::ConnectedPeers { reply: tx }).await;
+        rx.await.unwrap_or_default()
+    }
+
+    /// Current direct and relayed listen addresses, including reservations
+    /// completed before an event subscriber was attached.
+    pub async fn listen_addresses(&self) -> Vec<Multiaddr> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(Command::ListenAddresses { reply: tx }).await;
         rx.await.unwrap_or_default()
     }
 
@@ -592,6 +642,18 @@ fn is_relayed(address: &Multiaddr) -> bool {
     address.iter().any(|p| p == Protocol::P2pCircuit)
 }
 
+fn relay_peer_from_address(address: &Multiaddr) -> Option<PeerId> {
+    let mut last_peer = None;
+    for protocol in address.iter() {
+        match protocol {
+            Protocol::P2pCircuit => return last_peer,
+            Protocol::P2p(peer) => last_peer = Some(peer),
+            _ => {}
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RequestDecision {
     Allowed,
@@ -651,7 +713,10 @@ async fn event_loop(
     mut cmd_rx: mpsc::Receiver<Command>,
     event_tx: tokio::sync::broadcast::Sender<NodeEvent>,
     mut pending_relays: HashMap<PeerId, Multiaddr>,
+    mut peer_cache: PeerCache,
 ) {
+    let mut relay_addresses = pending_relays.clone();
+    let mut requested_relays: HashSet<PeerId> = HashSet::new();
     let mut peers: HashSet<PeerId> = HashSet::new();
     let mut pending: HashMap<request_response::OutboundRequestId, PendingKind> = HashMap::new();
     let mut index_pending: HashMap<request_response::OutboundRequestId, PendingKind> = HashMap::new();
@@ -663,6 +728,12 @@ async fn event_loop(
     let mut announce_queries: HashMap<kad::QueryId, String> = HashMap::new();
     let mut reannounce = tokio::time::interval(REANNOUNCE_INTERVAL);
     reannounce.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut cache_flush = tokio::time::interval(PEER_CACHE_FLUSH_INTERVAL);
+    cache_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut relay_retry = tokio::time::interval(REANNOUNCE_INTERVAL);
+    relay_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Do not race the initial Kademlia dial; subsequent ticks retry lost relays.
+    relay_retry.tick().await;
 
     loop {
         tokio::select! {
@@ -715,6 +786,9 @@ async fn event_loop(
                     Command::ConnectedPeers { reply } => {
                         let _ = reply.send(peers.iter().copied().collect());
                     }
+                    Command::ListenAddresses { reply } => {
+                        let _ = reply.send(swarm.listeners().cloned().collect());
+                    }
                     Command::StartProviding { root_hash } => {
                         announce(&mut swarm, &mut to_announce, &mut announce_queries, &root_hash);
                     }
@@ -756,6 +830,9 @@ async fn event_loop(
                     }
                     Command::Shutdown => {
                         info!("node shutting down");
+                        if let Err(error) = peer_cache.flush() {
+                            warn!("cannot persist peer cache: {error}");
+                        }
                         return;
                     }
                 }
@@ -765,6 +842,43 @@ async fn event_loop(
                 let pending_announces: Vec<String> = to_announce.iter().cloned().collect();
                 for root_hash in pending_announces {
                     announce(&mut swarm, &mut to_announce, &mut announce_queries, &root_hash);
+                }
+            }
+
+            _ = cache_flush.tick() => {
+                if let Err(error) = peer_cache.flush() {
+                    warn!("cannot persist peer cache: {error}");
+                }
+            }
+
+            _ = relay_retry.tick() => {
+                let retries: Vec<_> = pending_relays
+                    .iter()
+                    .filter(|(peer, _)| !requested_relays.contains(peer))
+                    .map(|(peer, address)| (*peer, address.clone()))
+                    .collect();
+                for (peer, address) in retries {
+                    if swarm.connected_peers().any(|connected| connected == &peer) {
+                        if requested_relays.len() >= MAX_DISCOVERED_RELAYS {
+                            continue;
+                        }
+                        let circuit = address
+                            .clone()
+                            .with(Protocol::P2p(peer))
+                            .with(Protocol::P2pCircuit);
+                        match swarm.listen_on(circuit) {
+                            Ok(_) => {
+                                requested_relays.insert(peer);
+                                pending_relays.remove(&peer);
+                            }
+                            Err(error) => debug!("cannot renew relay reservation with {peer}: {error}"),
+                        }
+                    } else {
+                        let dial = address.with(Protocol::P2p(peer));
+                        if let Err(error) = swarm.dial(dial) {
+                            debug!("cannot retry relay {peer}: {error}");
+                        }
+                    }
                 }
             }
 
@@ -782,6 +896,12 @@ async fn event_loop(
                     SwarmEvent::ExpiredListenAddr { address, .. } => {
                         if is_relayed(&address) {
                             swarm.remove_external_address(&address);
+                            if let Some(peer) = relay_peer_from_address(&address) {
+                                requested_relays.remove(&peer);
+                                if let Some(relay_address) = relay_addresses.get(&peer) {
+                                    pending_relays.insert(peer, relay_address.clone());
+                                }
+                            }
                         }
                     }
 
@@ -791,14 +911,27 @@ async fn event_loop(
                             let _ = event_tx.send(NodeEvent::PeerDiscovered { peer: peer_id });
                         }
                         if !endpoint.is_relayed() {
-                            if let Some(relay_addr) = pending_relays.remove(&peer_id) {
-                                let circuit_addr = relay_addr
-                                    .clone()
-                                    .with(Protocol::P2p(peer_id))
-                                    .with(Protocol::P2pCircuit);
-                                if let Err(error) = swarm.listen_on(circuit_addr) {
-                                    warn!("cannot request relay reservation from {peer_id}: {error}");
-                                    pending_relays.insert(peer_id, relay_addr);
+                            peer_cache.observe(
+                                peer_id,
+                                endpoint.get_remote_address(),
+                                relay_addresses.contains_key(&peer_id),
+                                growl_econ::now_ms(),
+                            );
+                            if requested_relays.len() < MAX_DISCOVERED_RELAYS {
+                                if let Some(relay_addr) = pending_relays.remove(&peer_id) {
+                                    let circuit_addr = relay_addr
+                                        .clone()
+                                        .with(Protocol::P2p(peer_id))
+                                        .with(Protocol::P2pCircuit);
+                                    match swarm.listen_on(circuit_addr) {
+                                        Ok(_) => {
+                                            requested_relays.insert(peer_id);
+                                        }
+                                        Err(error) => {
+                                            warn!("cannot request relay reservation from {peer_id}: {error}");
+                                            pending_relays.insert(peer_id, relay_addr);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -810,6 +943,10 @@ async fn event_loop(
                         debug!("connection closed to {peer_id}");
                         if num_established == 0 {
                             request_limits.remove(&peer_id);
+                            requested_relays.remove(&peer_id);
+                            if let Some(address) = relay_addresses.get(&peer_id) {
+                                pending_relays.insert(peer_id, address.clone());
+                            }
                         }
                     }
 
@@ -817,6 +954,12 @@ async fn event_loop(
                         for (peer, addr) in list {
                             debug!("mDNS discovered {peer} at {addr}");
                             observe_peer(&store, &peer, true);
+                            peer_cache.observe(
+                                peer,
+                                &addr,
+                                relay_addresses.contains_key(&peer),
+                                growl_econ::now_ms(),
+                            );
                             swarm.add_peer_address(peer, addr.clone());
                             swarm.behaviour_mut().kad.add_address(&peer, addr);
                             if peers.insert(peer) {
@@ -837,9 +980,41 @@ async fn event_loop(
                     SwarmEvent::Behaviour(GrowlBehaviourEvent::Identify(
                         identify::Event::Received { peer_id, info, .. },
                     )) => {
-                        debug!("identify from {peer_id}: {} addrs", info.listen_addrs.len());
-                        for addr in info.listen_addrs.into_iter().take(32) {
-                            swarm.behaviour_mut().kad.add_address(&peer_id, addr);
+                        let is_relay = info
+                            .protocols
+                            .iter()
+                            .any(|protocol| protocol.to_string() == RELAY_HOP_PROTOCOL);
+                        debug!("identify from {peer_id}: {} addrs, relay={is_relay}", info.listen_addrs.len());
+                        for addr in info.listen_addrs.iter().take(32) {
+                            peer_cache.observe(peer_id, addr, is_relay, growl_econ::now_ms());
+                            swarm.behaviour_mut().kad.add_address(&peer_id, addr.clone());
+                        }
+                        if is_relay {
+                            if let Some(address) = info.listen_addrs.iter().find(|addr| !is_relayed(addr)).cloned() {
+                                relay_addresses.insert(peer_id, address.clone());
+                                swarm.behaviour_mut().autonat.add_server(peer_id, Some(address));
+                            }
+                            if !requested_relays.contains(&peer_id)
+                                && requested_relays.len() < MAX_DISCOVERED_RELAYS
+                            {
+                                if let Some(relay_addr) = relay_addresses.get(&peer_id).cloned() {
+                                    let circuit_addr = relay_addr
+                                        .clone()
+                                        .with(Protocol::P2p(peer_id))
+                                        .with(Protocol::P2pCircuit);
+                                    match swarm.listen_on(circuit_addr) {
+                                        Ok(_) => {
+                                            info!("discovered relay {peer_id}; requesting reservation");
+                                            requested_relays.insert(peer_id);
+                                            pending_relays.remove(&peer_id);
+                                        }
+                                        Err(error) => {
+                                            warn!("cannot use discovered relay {peer_id}: {error}");
+                                            pending_relays.insert(peer_id, relay_addr);
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -912,9 +1087,17 @@ async fn event_loop(
                     }
 
                     SwarmEvent::Behaviour(GrowlBehaviourEvent::Kad(kad::Event::RoutingUpdated {
-                        peer, ..
+                        peer, addresses, ..
                     })) => {
                         debug!("kad routing updated with {peer}");
+                        for address in addresses.iter() {
+                            peer_cache.observe(
+                                peer,
+                                address,
+                                relay_addresses.contains_key(&peer),
+                                growl_econ::now_ms(),
+                            );
+                        }
                         observe_peer(&store, &peer, true);
                         if peers.insert(peer) {
                             let _ = event_tx.send(NodeEvent::PeerDiscovered { peer });
@@ -1321,6 +1504,12 @@ mod tests {
         let address: Multiaddr = "/ip4/203.0.113.10/tcp/4001/p2p-circuit".parse().unwrap();
         assert!(is_relayed(&address));
         assert!(!is_relayed(&"/ip4/203.0.113.10/tcp/4001".parse().unwrap()));
+
+        let relay = PeerId::random();
+        let circuit: Multiaddr = format!("/ip4/203.0.113.10/tcp/4001/p2p/{relay}/p2p-circuit")
+            .parse()
+            .unwrap();
+        assert_eq!(relay_peer_from_address(&circuit), Some(relay));
     }
 
     #[test]
@@ -1406,5 +1595,124 @@ mod tests {
         );
         assert!(matches!(rejected, GrowlResponse::TransferRejected { .. }));
         std::fs::remove_file(path).unwrap();
+    }
+
+    fn test_directory(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "growl-node-{name}-{}-{}",
+            std::process::id(),
+            growl_econ::now_ms()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn unused_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn empty_store() -> SharedStore {
+        Arc::new(Mutex::new(Store::open_in_memory().unwrap()))
+    }
+
+    #[tokio::test]
+    async fn cached_peers_rejoin_dht_without_original_bootstrap_config() {
+        let directory = test_directory("restart");
+        let port = unused_port();
+        let first = Node::start(
+            empty_store(),
+            NodeConfig {
+                port,
+                mdns: false,
+                ..NodeConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let bootstrap = format!("/ip4/127.0.0.1/tcp/{port}/p2p/{}", first.peer_id);
+        let cache_path = directory.join("peer-cache.json");
+        let second = Node::start(
+            empty_store(),
+            NodeConfig {
+                bootstrap: vec![bootstrap],
+                mdns: false,
+                peer_cache_path: Some(cache_path.clone()),
+                ..NodeConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.wait_for_peer(Duration::from_secs(10)).await, Some(first.peer_id));
+        second.shutdown().await;
+        assert!(cache_path.exists());
+
+        let restarted = Node::start(
+            empty_store(),
+            NodeConfig {
+                mdns: false,
+                peer_cache_path: Some(cache_path),
+                ..NodeConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            restarted.wait_for_peer(Duration::from_secs(10)).await,
+            Some(first.peer_id),
+            "cached address should bootstrap a node with no configured servers"
+        );
+        restarted.shutdown().await;
+        first.shutdown().await;
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_is_discovered_by_protocol_without_manual_relay_config() {
+        let directory = test_directory("relay-discovery");
+        let relay_identity = directory.join("relay.key");
+        let relay_peer: PeerId = peer_id_at(&relay_identity).unwrap().parse().unwrap();
+        let relay_port = unused_port();
+        let relay_address: Multiaddr = format!("/ip4/127.0.0.1/tcp/{relay_port}").parse().unwrap();
+        let relay_task = tokio::spawn(crate::relay::run_relay(crate::relay::RelayConfig {
+            port: relay_port,
+            identity_path: Some(relay_identity),
+            external_addresses: vec![relay_address.to_string()],
+            ..crate::relay::RelayConfig::default()
+        }));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let cache_path = directory.join("peer-cache.json");
+        let node = Node::start(
+            empty_store(),
+            NodeConfig {
+                bootstrap: vec![format!("{relay_address}/p2p/{relay_peer}")],
+                relays: vec![],
+                mdns: false,
+                peer_cache_path: Some(cache_path.clone()),
+                ..NodeConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let reservation = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if node.listen_addresses().await.iter().any(is_relayed) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await;
+        assert!(reservation.is_ok(), "Identify should trigger a relay reservation");
+        node.shutdown().await;
+        relay_task.abort();
+
+        let cache = PeerCache::load(Some(cache_path)).unwrap();
+        assert!(cache.entries().iter().any(|entry| entry.relay));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

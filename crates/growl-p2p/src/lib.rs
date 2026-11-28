@@ -11,12 +11,13 @@ pub mod discovery;
 pub mod download;
 pub mod indexer;
 pub mod node;
+mod peer_cache;
 pub mod protocol;
 pub mod relay;
 
 pub use bootstrap::{run_bootstrap, BootstrapConfig};
 pub use discovery::{
-    parse_content_cid, publish_product, verify_content_cid, verify_publication,
+    parse_content_cid, publish_product, repair_publication, verify_content_cid, verify_publication,
     ContentAddressedStore, DiscoveryError, IpfsClient, MetadataDraft, ProductMetadata,
     PublishedProduct, VerifiedProduct, PRODUCT_METADATA_SCHEMA,
 };

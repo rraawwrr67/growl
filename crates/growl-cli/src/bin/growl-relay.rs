@@ -21,6 +21,10 @@ struct Args {
     #[arg(long)]
     external_address: Vec<String>,
 
+    /// Any existing DHT member with /p2p/<PeerId>; repeatable.
+    #[arg(long)]
+    bootstrap: Vec<String>,
+
     #[arg(long, default_value_t = 64)]
     max_reservations: usize,
 
@@ -57,6 +61,7 @@ async fn main() -> Result<()> {
         port: args.port,
         identity_path: Some(args.identity_path),
         external_addresses: args.external_address,
+        bootstrap: args.bootstrap,
         max_reservations: args.max_reservations,
         max_circuits: args.max_circuits,
         max_circuits_per_peer: args.max_circuits_per_peer,

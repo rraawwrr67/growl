@@ -14,7 +14,7 @@ use libp2p::{autonat, identify, kad, noise, relay, tcp, yamux, Multiaddr};
 use libp2p_connection_limits::ConnectionLimits;
 use tracing::{debug, info};
 
-use crate::node::load_or_generate_identity;
+use crate::node::{load_or_generate_identity, parse_bootstrap_addr};
 
 const MAX_PENDING_INCOMING: u32 = 32;
 const MAX_PENDING_OUTGOING: u32 = 32;
@@ -32,6 +32,9 @@ pub struct RelayConfig {
     pub identity_path: Option<PathBuf>,
     /// Public addresses advertised in reservations, without `/p2p/<PeerId>`.
     pub external_addresses: Vec<String>,
+    /// Any existing DHT members. Joining through one of many independent
+    /// bootstrap hints lets other nodes discover this relay through Identify.
+    pub bootstrap: Vec<String>,
     pub max_reservations: usize,
     pub max_circuits: usize,
     pub max_circuits_per_peer: usize,
@@ -46,6 +49,7 @@ impl Default for RelayConfig {
             port: 4001,
             identity_path: None,
             external_addresses: vec![],
+            bootstrap: vec![],
             max_reservations: 64,
             max_circuits: 16,
             max_circuits_per_peer: 2,
@@ -152,6 +156,17 @@ pub async fn run_relay(config: RelayConfig) -> anyhow::Result<()> {
             "external relay address cannot contain /p2p-circuit"
         );
         swarm.add_external_address(address);
+    }
+    for value in &config.bootstrap {
+        let (peer, address) = parse_bootstrap_addr(value)
+            .with_context(|| format!("invalid bootstrap address {value:?}"))?;
+        swarm.behaviour_mut().kad.add_address(&peer, address.clone());
+        swarm.behaviour_mut().autonat.add_server(peer, Some(address));
+    }
+    if !config.bootstrap.is_empty() {
+        if let Err(error) = swarm.behaviour_mut().kad.bootstrap() {
+            debug!("relay DHT join has not started: {error:?}");
+        }
     }
 
     println!("Relay Peer ID: {peer_id}");

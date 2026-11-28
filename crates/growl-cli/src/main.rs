@@ -57,8 +57,23 @@ enum Command {
         #[arg(long = "tag")]
         tags: Vec<String>,
         /// Kubo RPC endpoint. Requires --product and --version; repeatable.
+        /// Use endpoints operated independently of one another.
         #[arg(long)]
         ipfs_api: Vec<String>,
+        /// Confirmed pins required for each document (default: min(2, endpoints)).
+        #[arg(long)]
+        ipfs_write_quorum: Option<usize>,
+    },
+    /// Repair or extend IPFS pins without changing publication CIDs.
+    Replicate {
+        /// Hex root hash of an existing IPFS publication.
+        root_hash: String,
+        /// Independent Kubo RPC endpoint; repeatable.
+        #[arg(long, required = true)]
+        ipfs_api: Vec<String>,
+        /// Confirmed pins required for each document (default: min(2, endpoints)).
+        #[arg(long)]
+        ipfs_write_quorum: Option<usize>,
     },
     /// List all files this node knows about.
     List,
@@ -239,6 +254,7 @@ async fn main() -> Result<()> {
             description,
             tags,
             ipfs_api,
+            ipfs_write_quorum,
         } => {
             let file = file
                 .canonicalize()
@@ -275,7 +291,10 @@ async fn main() -> Result<()> {
                     manifest.product.is_some() && manifest.content_version.is_some(),
                     "--ipfs-api requires --product and --version"
                 );
-                let content = IpfsClient::new(ipfs_api)?;
+                let content = match ipfs_write_quorum {
+                    Some(quorum) => IpfsClient::with_write_quorum(ipfs_api, quorum)?,
+                    None => IpfsClient::new(ipfs_api)?,
+                };
                 let author_peer = growl_p2p::peer_id_at(&cli.data_dir.join("identity.key"))?
                     .parse::<libp2p::PeerId>()?;
                 let publication = growl_p2p::publish_product(
@@ -292,12 +311,44 @@ async fn main() -> Result<()> {
                 let publication_path = save_publication(&cli.data_dir, &publication)?;
                 println!("Manifest CID: {}", publication.metadata.manifest_cid);
                 println!("Metadata CID: {}", publication.metadata_cid);
+                println!(
+                    "IPFS pins: at least {} of {} endpoints confirmed each document",
+                    content.write_quorum(),
+                    content.endpoint_count()
+                );
+                if content.write_quorum() == 1 {
+                    println!("Warning: one pin is not durable replication; add independent endpoints and run `growl replicate`.");
+                }
                 println!("Publication:  {}", publication_path.display());
                 println!("Start `growl seed --indexer <ADDR>` to announce it independently.");
             } else {
                 println!();
                 println!("Share the root hash with a peer so they can download the file.");
             }
+        }
+
+        Command::Replicate {
+            root_hash,
+            ipfs_api,
+            ipfs_write_quorum,
+        } => {
+            let publication = load_publication(&cli.data_dir, &root_hash)?
+                .ok_or_else(|| anyhow::anyhow!("no IPFS publication found for {root_hash}"))?;
+            let entry = store.get_file(&root_hash)?;
+            let manifest = Manifest::from_json(&entry.manifest_json)?;
+            let content = match ipfs_write_quorum {
+                Some(quorum) => IpfsClient::with_write_quorum(ipfs_api, quorum)?,
+                None => IpfsClient::new(ipfs_api)?,
+            };
+            let verified = growl_p2p::repair_publication(&content, &publication, &manifest).await?;
+            println!("Replicated and verified {}", verified.manifest.root_hash);
+            println!("Manifest CID: {}", verified.publication.metadata.manifest_cid);
+            println!("Metadata CID: {}", verified.publication.metadata_cid);
+            println!(
+                "IPFS pins: at least {} of {} endpoints confirmed each document",
+                content.write_quorum(),
+                content.endpoint_count()
+            );
         }
 
         Command::List => {
@@ -401,6 +452,7 @@ async fn main() -> Result<()> {
                     indexers: indexer.clone(),
                     mdns: !no_mdns,
                     identity_path: Some(cli.data_dir.join("identity.key")),
+                    peer_cache_path: Some(cli.data_dir.join("peer-cache.json")),
                 },
             )
             .await?;
@@ -478,6 +530,7 @@ async fn main() -> Result<()> {
                     indexers: indexer.clone(),
                     mdns: !no_mdns,
                     identity_path: Some(cli.data_dir.join("identity.key")),
+                    peer_cache_path: Some(cli.data_dir.join("peer-cache.json")),
                 },
             )
             .await?;
@@ -538,6 +591,7 @@ async fn main() -> Result<()> {
                     indexers: vec![],
                     mdns: !no_mdns,
                     identity_path: Some(cli.data_dir.join("identity.key")),
+                    peer_cache_path: Some(cli.data_dir.join("peer-cache.json")),
                 },
             )
             .await?;

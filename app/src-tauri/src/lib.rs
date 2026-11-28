@@ -546,6 +546,7 @@ pub fn run() {
                     indexers: configured_peers("GROWL_INDEXERS"),
                     mdns: true,
                     identity_path: Some(data_dir.join("identity.key")),
+                    peer_cache_path: Some(data_dir.join("peer-cache.json")),
                 },
             ))
             .expect("start P2P node");

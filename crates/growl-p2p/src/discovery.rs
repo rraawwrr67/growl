@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use cid::Cid;
-use futures::StreamExt;
+use futures::{stream::FuturesUnordered, StreamExt};
 use multihash::Multihash;
 use reqwest::{multipart, Url};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
@@ -222,6 +222,57 @@ pub async fn verify_publication<C: ContentAddressedStore + ?Sized>(
     })
 }
 
+/// Re-pin the exact original documents without changing their CIDs or timestamp.
+///
+/// This repairs lost/expired pins on replacement infrastructure. The final read
+/// verification ensures that both documents still resolve and cross-reference
+/// one another after replication.
+pub async fn repair_publication<C: ContentAddressedStore + ?Sized>(
+    content: &C,
+    publication: &PublishedProduct,
+    manifest: &Manifest,
+) -> Result<VerifiedProduct, DiscoveryError> {
+    publication.validate_shape()?;
+    manifest.validate()?;
+    if manifest.root_hash != publication.metadata.root_hash
+        || manifest.product.as_deref() != Some(publication.metadata.product.as_str())
+        || manifest.content_version != Some(publication.metadata.content_version)
+    {
+        return Err(DiscoveryError::InvalidMetadata(
+            "local manifest does not match the publication".into(),
+        ));
+    }
+
+    let manifest_bytes = serde_json::to_vec_pretty(manifest)?;
+    verify_content_cid(&publication.metadata.manifest_cid, &manifest_bytes)?;
+    let manifest_cid = content
+        .put(
+            &format!("{}.growl.json", manifest.root_hash),
+            manifest_bytes,
+        )
+        .await?;
+    if manifest_cid != publication.metadata.manifest_cid {
+        return Err(DiscoveryError::InvalidMetadata(
+            "replicated manifest CID changed".into(),
+        ));
+    }
+
+    let metadata_bytes = serde_json::to_vec_pretty(&publication.metadata)?;
+    verify_content_cid(&publication.metadata_cid, &metadata_bytes)?;
+    let metadata_cid = content
+        .put(
+            &format!("{}.product.json", manifest.root_hash),
+            metadata_bytes,
+        )
+        .await?;
+    if metadata_cid != publication.metadata_cid {
+        return Err(DiscoveryError::InvalidMetadata(
+            "replicated metadata CID changed".into(),
+        ));
+    }
+    verify_publication(content, publication).await
+}
+
 /// Parse a CID and restrict publication identities to SHA2-256 multihashes.
 pub fn parse_content_cid(value: &str) -> Result<Cid, DiscoveryError> {
     let cid = Cid::from_str(value).map_err(|error| DiscoveryError::InvalidCid(error.to_string()))?;
@@ -252,20 +303,41 @@ pub trait ContentAddressedStore {
     async fn get(&self, cid: &str, max_bytes: usize) -> Result<Vec<u8>, DiscoveryError>;
 }
 
-/// Kubo RPC client with endpoint failover. No operator-specific default is set.
+/// Kubo RPC client with concurrent reads and quorum-based persistent writes.
+///
+/// Every `add` uses Kubo's `pin=true`. With the default policy a publication is
+/// accepted only after two distinct endpoints confirm it (or one when only one
+/// endpoint was configured). Callers should choose endpoints run by independent
+/// operators; multiple URLs on one machine do not provide independent storage.
 #[derive(Clone)]
 pub struct IpfsClient {
     endpoints: Vec<Url>,
+    write_quorum: usize,
     http: reqwest::Client,
 }
 
 impl IpfsClient {
     pub fn new(endpoints: Vec<String>) -> Result<Self, DiscoveryError> {
+        Self::build(endpoints, None)
+    }
+
+    pub fn with_write_quorum(
+        endpoints: Vec<String>,
+        write_quorum: usize,
+    ) -> Result<Self, DiscoveryError> {
+        Self::build(endpoints, Some(write_quorum))
+    }
+
+    fn build(
+        endpoints: Vec<String>,
+        requested_quorum: Option<usize>,
+    ) -> Result<Self, DiscoveryError> {
         if endpoints.is_empty() {
             return Err(DiscoveryError::Ipfs(
                 "at least one IPFS RPC endpoint is required".into(),
             ));
         }
+        let mut unique = std::collections::HashSet::new();
         let endpoints = endpoints
             .into_iter()
             .map(|endpoint| {
@@ -278,16 +350,35 @@ impl IpfsClient {
                 }
                 Ok(url)
             })
+            .filter(|result| match result {
+                Ok(url) => unique.insert(url.to_string()),
+                Err(_) => true,
+            })
             .collect::<Result<Vec<_>, DiscoveryError>>()?;
+        let write_quorum = requested_quorum.unwrap_or_else(|| endpoints.len().min(2).max(1));
+        if write_quorum == 0 || write_quorum > endpoints.len() {
+            return Err(DiscoveryError::Ipfs(format!(
+                "IPFS write quorum must be between 1 and {}",
+                endpoints.len()
+            )));
+        }
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(45))
             .build()
             .map_err(|error| DiscoveryError::Ipfs(error.to_string()))?;
-        Ok(Self { endpoints, http })
+        Ok(Self {
+            endpoints,
+            write_quorum,
+            http,
+        })
     }
 
     pub fn endpoint_count(&self) -> usize {
         self.endpoints.len()
+    }
+
+    pub fn write_quorum(&self) -> usize {
+        self.write_quorum
     }
 
     fn rpc_url(base: &Url, operation: &str, arg: Option<&str>) -> Url {
@@ -311,14 +402,47 @@ impl IpfsClient {
         url
     }
 
+    /// Write and pin to every endpoint concurrently, succeeding only when the
+    /// configured number of endpoints returned the expected content identity.
     pub async fn add(&self, file_name: &str, bytes: Vec<u8>) -> Result<String, DiscoveryError> {
+        let expected = Cid::new_v1(
+            0x55,
+            Multihash::<64>::wrap(SHA2_256_CODE, &growl_core::sha256(&bytes))
+                .map_err(|error| DiscoveryError::InvalidCid(error.to_string()))?,
+        )
+        .to_string();
+        let mut writes: FuturesUnordered<_> = self
+            .endpoints
+            .iter()
+            .map(|endpoint| {
+                let bytes = bytes.clone();
+                async move {
+                    (endpoint, self.add_at(endpoint, file_name, bytes).await)
+                }
+            })
+            .collect();
+        let mut confirmed = 0usize;
         let mut errors = Vec::new();
-        for endpoint in &self.endpoints {
-            match self.add_at(endpoint, file_name, bytes.clone()).await {
-                Ok(cid) => return Ok(cid),
+        while let Some((endpoint, result)) = writes.next().await {
+            match result {
+                Ok(cid) if cid == expected => confirmed += 1,
+                Ok(cid) => errors.push(format!(
+                    "{endpoint}: endpoint returned {cid}, expected {expected}"
+                )),
                 Err(error) => errors.push(format!("{endpoint}: {error}")),
             }
         }
+        if confirmed >= self.write_quorum {
+            return Ok(expected);
+        }
+        errors.insert(
+            0,
+            format!(
+                "only {confirmed}/{} IPFS pins confirmed; required {}",
+                self.endpoints.len(),
+                self.write_quorum
+            ),
+        );
         Err(DiscoveryError::Ipfs(errors.join("; ")))
     }
 
@@ -356,11 +480,21 @@ impl IpfsClient {
         Ok(added.hash)
     }
 
+    /// Race independent reads and accept the first byte string whose hash
+    /// matches the requested CID. Slow or unavailable endpoints do not serialize
+    /// failover behind their full request timeout.
     pub async fn fetch(&self, cid: &str, max_bytes: usize) -> Result<Vec<u8>, DiscoveryError> {
         parse_content_cid(cid)?;
+        let mut reads: FuturesUnordered<_> = self
+            .endpoints
+            .iter()
+            .map(|endpoint| async move {
+                (endpoint, self.fetch_at(endpoint, cid, max_bytes).await)
+            })
+            .collect();
         let mut errors = Vec::new();
-        for endpoint in &self.endpoints {
-            match self.fetch_at(endpoint, cid, max_bytes).await {
+        while let Some((endpoint, result)) = reads.next().await {
+            match result {
                 Ok(bytes) => return Ok(bytes),
                 Err(error) => errors.push(format!("{endpoint}: {error}")),
             }
@@ -641,22 +775,96 @@ mod tests {
         (format!("http://{address}"), task)
     }
 
+    fn unavailable_endpoint() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        format!("http://{address}")
+    }
+
     #[tokio::test]
-    async fn kubo_http_add_cat_and_endpoint_failover_verify_bytes() {
+    async fn kubo_http_explicit_single_quorum_allows_degraded_operation() {
         let content = std::sync::Arc::new(MemoryContent::default());
         let (endpoint, server) = spawn_kubo_rpc(content.clone()).await;
-        let unavailable = {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap();
-            drop(listener);
-            format!("http://{address}")
-        };
-        let client = IpfsClient::new(vec![unavailable, endpoint]).unwrap();
+        let client = IpfsClient::with_write_quorum(
+            vec![unavailable_endpoint(), endpoint],
+            1,
+        )
+        .unwrap();
         let payload = b"manifest over Kubo RPC".to_vec();
         let cid = client.add("manifest.json", payload.clone()).await.unwrap();
         verify_content_cid(&cid, &payload).unwrap();
         let fetched = client.fetch(&cid, 1024).await.unwrap();
         assert_eq!(fetched, payload);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn default_replication_survives_one_of_three_ipfs_endpoints_failing() {
+        let content_a = std::sync::Arc::new(MemoryContent::default());
+        let content_b = std::sync::Arc::new(MemoryContent::default());
+        let (endpoint_a, server_a) = spawn_kubo_rpc(content_a.clone()).await;
+        let (endpoint_b, server_b) = spawn_kubo_rpc(content_b.clone()).await;
+        let client = IpfsClient::new(vec![
+            unavailable_endpoint(),
+            endpoint_a,
+            endpoint_b,
+        ])
+        .unwrap();
+        assert_eq!(client.write_quorum(), 2);
+
+        let payload = b"replicated and pinned manifest".to_vec();
+        let cid = client.add("manifest.json", payload.clone()).await.unwrap();
+        assert_eq!(content_a.values.lock().unwrap().get(&cid), Some(&payload));
+        assert_eq!(content_b.values.lock().unwrap().get(&cid), Some(&payload));
+
+        server_a.abort();
+        assert_eq!(client.fetch(&cid, 1024).await.unwrap(), payload);
+        server_b.abort();
+    }
+
+    #[tokio::test]
+    async fn publication_fails_when_pin_quorum_cannot_be_reached() {
+        let content = std::sync::Arc::new(MemoryContent::default());
+        let (endpoint, server) = spawn_kubo_rpc(content).await;
+        let client = IpfsClient::new(vec![unavailable_endpoint(), endpoint]).unwrap();
+        let error = client
+            .add("manifest.json", b"must have two pins".to_vec())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("required 2"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn repair_restores_identical_documents_on_empty_replica() {
+        let source = MemoryContent::default();
+        let replica = MemoryContent::default();
+        let path = std::env::temp_dir().join(format!(
+            "growl-repair-{}-{}",
+            std::process::id(),
+            growl_econ::now_ms()
+        ));
+        let manifest = test_manifest(&path);
+        let publication = publish_product(
+            &source,
+            &manifest,
+            &libp2p::PeerId::random(),
+            MetadataDraft::default(),
+        )
+        .await
+        .unwrap();
+        let original_time = publication.metadata.published_at_ms;
+        let verified = repair_publication(&replica, &publication, &manifest)
+            .await
+            .unwrap();
+        assert_eq!(verified.publication, publication);
+        assert_eq!(verified.publication.metadata.published_at_ms, original_time);
+        assert!(replica
+            .values
+            .lock()
+            .unwrap()
+            .contains_key(&publication.metadata_cid));
+        std::fs::remove_file(path).unwrap();
     }
 }
