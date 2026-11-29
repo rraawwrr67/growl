@@ -106,11 +106,12 @@ export async function sendPurchaseTransaction(purchase: Purchase): Promise<strin
 
 async function sendEvm(purchase: Purchase): Promise<string> {
   const provider = await getEvmProvider();
-  if (!provider.connected) await provider.connect();
-  if (provider.accounts[0]?.toLowerCase() !== purchase.buyerAddress.toLowerCase()) {
-    throw new Error("Переключите WalletConnect на адрес покупателя, привязанный к этой покупке.");
+  const accounts = await provider.request({ method: "eth_requestAccounts" }) as string[];
+  if (accounts[0]?.toLowerCase() !== purchase.buyerAddress.toLowerCase()) {
+    throw new Error("Переключите EVM-кошелёк на адрес покупателя, привязанный к этой покупке.");
   }
-  if (provider.chainId !== base.id) {
+  const chainId = await provider.request({ method: "eth_chainId" }) as string;
+  if (Number.parseInt(chainId, 16) !== base.id) {
     await provider.request({ method: "wallet_switchEthereumChain", params: [{ chainId: `0x${base.id.toString(16)}` }] });
   }
   const transport = custom(provider);

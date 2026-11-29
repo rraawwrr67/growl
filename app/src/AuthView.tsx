@@ -13,7 +13,7 @@ import {
   Wallet,
   X,
 } from "lucide-react";
-import type { AuthOutcome } from "./walletAuth";
+import type { AuthOutcome, AuthStage, EvmWallet } from "./walletAuth";
 import { useLanguage } from "./language";
 import type { Language } from "./language";
 import LanguageToggle from "./LanguageToggle";
@@ -21,7 +21,7 @@ import LanguageToggle from "./LanguageToggle";
 type WalletId = "ethereum" | "ton";
 
 const WALLET_OPTIONS: { id: WalletId; name: string; wallets: string }[] = [
-  { id: "ethereum", name: "Ethereum", wallets: "MetaMask, Trust Wallet · WalletConnect" },
+  { id: "ethereum", name: "Ethereum", wallets: "MetaMask, Rabby · EIP-6963 / EIP-1193" },
   { id: "ton", name: "TON", wallets: "Tonkeeper, MyTonWallet · TON Connect" },
 ];
 
@@ -33,15 +33,21 @@ const AUTH_COPY = {
     titleAccent: "возвращением",
     subtitle: "Подключите кошелёк, чтобы продолжить путешествие.",
     walletOptionsLabel: "Выбор сети кошелька",
-    waiting: "Ожидаем подпись…",
+    stages: {
+      connecting: "Подтвердите подключение в кошельке…",
+      browser: "Завершите подключение в системном браузере…",
+      signing: "Подпишите сообщение для входа…",
+      verifying: "Проверяем подпись…",
+    },
     connect: (wallet?: string) => `Подключить ${wallet ?? "кошелёк"}`,
-    tauriNotice: "Вход — только подпись сообщения. Без транзакции, комиссии и разрешения на списание.",
-    browserNotice: "Браузерный предпросмотр: демо-профиль, без реального кошелька и транзакций.",
+    demoConnect: "Открыть демо-профиль",
+    tauriNotice: "Вход — только подпись сообщения. Если провайдер недоступен в WebView, Growl откроет локальную страницу в системном браузере. Без Project ID и внешнего сервера авторизации.",
+    browserNotice: "Браузерный предпросмотр: кошелёк и TON Connect не используются. Доступен только локальный демо-профиль.",
     firstTime: "Впервые в Growl?",
     tutorialTrigger: "Как пользоваться сервисом",
     artTitle: "Ваш контент. Ваша сеть.",
     artCopy: "Делитесь файлами и получайте награды.",
-    rejected: "Запрос отклонён или отменён. Кошелёк не подключён.",
+    rejected: "Запрос отклонён или отменён. Вход не выполнен.",
     tutorial: {
       title: "Как пользоваться Growl",
       description: "Три шага до первой раздачи",
@@ -75,15 +81,21 @@ const AUTH_COPY = {
     titleAccent: "back",
     subtitle: "Connect your wallet to continue the adventure.",
     walletOptionsLabel: "Wallet network selection",
-    waiting: "Waiting for signature…",
+    stages: {
+      connecting: "Confirm the connection in your wallet…",
+      browser: "Finish connecting in your system browser…",
+      signing: "Sign the message to sign in…",
+      verifying: "Verifying your signature…",
+    },
     connect: (wallet?: string) => `Connect ${wallet ?? "wallet"}`,
-    tauriNotice: "Sign in with a message signature only. No transaction, fee, or spending approval.",
-    browserNotice: "Browser preview: demo profile, no real wallet or transactions.",
+    demoConnect: "Open demo profile",
+    tauriNotice: "Message signature only. If the WebView has no provider, Growl opens a local page in your system browser. No Project ID or external auth server.",
+    browserNotice: "Browser preview: no wallet or TON Connect is used. Only a local demo profile is available.",
     firstTime: "New to Growl?",
     tutorialTrigger: "How it works",
     artTitle: "Your content. Your network.",
     artCopy: "Share files and earn rewards.",
-    rejected: "Request was rejected or cancelled. Wallet not connected.",
+    rejected: "Request was rejected or cancelled. Sign-in was not completed.",
     tutorial: {
       title: "How Growl works",
       description: "Three steps to your first transfer",
@@ -224,12 +236,38 @@ function readableError(error: unknown, language: Language): string {
 export default function AuthView({ onAuthenticated }: { onAuthenticated: (outcome: AuthOutcome) => void }) {
   const { language } = useLanguage();
   const [selectedWallet, setSelectedWallet] = useState<WalletId | null>(null);
+  const [evmWallets, setEvmWallets] = useState<EvmWallet[]>([]);
+  const [selectedEvmRdns, setSelectedEvmRdns] = useState<string | null>(null);
   const [tutorialOpen, setTutorialOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [stage, setStage] = useState<AuthStage>("connecting");
   const [error, setError] = useState<string | null>(null);
   const tutorialTriggerRef = useRef<HTMLButtonElement>(null);
-  const selectedName = WALLET_OPTIONS.find((wallet) => wallet.id === selectedWallet)?.name;
+  const selectedEvm = evmWallets.find((wallet) => wallet.info.rdns === selectedEvmRdns);
+  const selectedName = selectedWallet === "ethereum" && selectedEvm
+    ? selectedEvm.info.name
+    : WALLET_OPTIONS.find((wallet) => wallet.id === selectedWallet)?.name;
   const copy = AUTH_COPY[language];
+
+  useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    let active = true;
+    let unsubscribe = () => {};
+    void import("./walletAuth").then(({ subscribeEvmWallets }) => {
+      if (!active) return;
+      unsubscribe = subscribeEvmWallets((wallets) => {
+        setEvmWallets(wallets);
+        setSelectedEvmRdns((current) => {
+          if (current && wallets.some((wallet) => wallet.info.rdns === current)) return current;
+          return wallets.length === 1 ? wallets[0].info.rdns : null;
+        });
+      });
+    }).catch(() => undefined);
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
 
   useEffect(() => {
     if (!tutorialOpen) return;
@@ -239,6 +277,7 @@ export default function AuthView({ onAuthenticated }: { onAuthenticated: (outcom
   const connect = async () => {
     if (!selectedWallet || busy) return;
     setBusy(true);
+    setStage("connecting");
     setError(null);
     try {
       if (!("__TAURI_INTERNALS__" in window)) {
@@ -258,8 +297,8 @@ export default function AuthView({ onAuthenticated }: { onAuthenticated: (outcom
       }
       const { connectEvm, connectTon } = await import("./walletAuth");
       const outcome = selectedWallet === "ethereum"
-        ? await connectEvm()
-        : await connectTon();
+        ? await connectEvm(undefined, setStage, selectedEvmRdns ?? undefined)
+        : await connectTon(undefined, setStage);
       onAuthenticated(outcome);
     } catch (connectError) {
       setError(readableError(connectError, language));
@@ -313,9 +352,40 @@ export default function AuthView({ onAuthenticated }: { onAuthenticated: (outcom
             })}
           </div>
 
-          <button type="button" className="wallet-connect-button" disabled={!selectedWallet || busy} onClick={() => void connect()}>
+          {selectedWallet === "ethereum" && evmWallets.length > 0 && (
+            <div className="evm-wallet-list" aria-label={language === "ru" ? "Обнаруженные EVM-кошельки" : "Detected EVM wallets"}>
+              {evmWallets.map((wallet) => (
+                <button
+                  type="button"
+                  key={wallet.info.uuid}
+                  className={selectedEvmRdns === wallet.info.rdns ? "evm-wallet-choice selected" : "evm-wallet-choice"}
+                  aria-pressed={selectedEvmRdns === wallet.info.rdns}
+                  disabled={busy}
+                  onClick={() => {
+                    setSelectedEvmRdns(wallet.info.rdns);
+                    setError(null);
+                  }}
+                >
+                  {wallet.info.icon.startsWith("data:image/") && <img src={wallet.info.icon} alt="" />}
+                  <span><strong>{wallet.info.name}</strong><small>{wallet.info.rdns}</small></span>
+                  {selectedEvmRdns === wallet.info.rdns && <Check size={16} />}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <button
+            type="button"
+            className="wallet-connect-button"
+            disabled={!selectedWallet || busy || (selectedWallet === "ethereum" && evmWallets.length > 0 && !selectedEvm)}
+            onClick={() => void connect()}
+          >
             {busy ? <LoaderCircle className="spin" size={18} /> : <Wallet size={18} />}
-            {busy ? copy.waiting : copy.connect(selectedName)}
+            {busy
+              ? copy.stages[stage]
+              : "__TAURI_INTERNALS__" in window
+                ? copy.connect(selectedName)
+                : copy.demoConnect}
           </button>
           <p className="wallet-feedback" aria-live="polite">
             {error ?? ("__TAURI_INTERNALS__" in window ? copy.tauriNotice : copy.browserNotice)}

@@ -4,8 +4,11 @@
 //! blockchain transaction. A session token is returned to the UI; only its
 //! SHA-256 hash is persisted.
 
+mod erc1271;
 mod evm;
 mod ton;
+
+pub use erc1271::verify_erc1271;
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -72,6 +75,12 @@ pub enum AuthError {
     Sqlite(#[from] rusqlite::Error),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("EVM RPC transport error: {0}")]
+    EvmTransport(#[from] reqwest::Error),
+    #[error("EVM RPC error: {0}")]
+    EvmProvider(String),
+    #[error("no ERC-1271 RPC configured for EVM chain {0}")]
+    ContractVerificationUnavailable(i64),
     #[error("invalid wallet address: {0}")]
     InvalidAddress(String),
     #[error("invalid chain id")]
@@ -189,6 +198,34 @@ pub struct AuthOutcome {
     pub linked_existing_profile: bool,
 }
 
+/// SIWE checks completed while the local auth database was locked. The value
+/// can leave the lock for ERC-1271 RPC without exposing mutable challenge data.
+pub struct PreparedEvmAuth {
+    pub(crate) challenge_id: String,
+    pub(crate) address: String,
+    pub(crate) message: String,
+    pub(crate) signature: String,
+    chain_id: i64,
+    expires_at_ms: i64,
+    link_token: Option<String>,
+    eoa_valid: bool,
+}
+
+impl PreparedEvmAuth {
+    pub fn chain_id(&self) -> i64 {
+        self.chain_id
+    }
+
+    pub fn is_eoa_valid(&self) -> bool {
+        self.eoa_valid
+    }
+}
+
+/// Proof returned only by a successful independent ERC-1271 RPC check.
+pub struct EvmContractProof {
+    challenge_id: String,
+}
+
 struct ChallengeRecord {
     network: WalletNetwork,
     address: Option<String>,
@@ -241,11 +278,32 @@ impl AuthStore {
         address: &str,
         chain_id: i64,
     ) -> Result<AuthChallenge, AuthError> {
-        if chain_id <= 0 {
+        self.create_evm_challenge_with_origin(address, chain_id, &self.domain, &self.uri)
+    }
+
+    /// Create SIWE for the actual browser origin when a local loopback bridge
+    /// is required. The default application origin remains unchanged for an
+    /// EIP-1193 provider discovered directly inside Growl.
+    pub fn create_evm_challenge_with_origin(
+        &self,
+        address: &str,
+        chain_id: i64,
+        domain: &str,
+        uri: &str,
+    ) -> Result<AuthChallenge, AuthError> {
+        if !matches!(chain_id, 1 | 10 | 56 | 137 | 8453 | 42161) {
             return Err(AuthError::InvalidChain);
+        }
+        if domain.trim().is_empty()
+            || domain.chars().any(char::is_whitespace)
+            || uri.chars().any(char::is_whitespace)
+            || !(uri.starts_with("https://") || uri.starts_with("http://"))
+        {
+            return Err(AuthError::InvalidMessage);
         }
         let address = evm::normalize_address(address)?;
         let now = now_ms()?;
+        self.conn.execute("DELETE FROM auth_challenges WHERE expires_at_ms <= ?1", [now])?;
         let issued = OffsetDateTime::from_unix_timestamp(now / 1000)
             .map_err(|_| AuthError::InvalidClock)?;
         let expires = issued + time::Duration::milliseconds(CHALLENGE_TTL_MS);
@@ -255,8 +313,6 @@ impl AuthStore {
         let nonce = random_hex(16);
         let message = format!(
             "{domain} wants you to sign in with your Ethereum account:\n{address}\n\nGrowl authenticates your wallet without a transaction.\n\nURI: {uri}\nVersion: 1\nChain ID: {chain_id}\nNonce: {nonce}\nIssued At: {issued_at}\nExpiration Time: {expires_at}",
-            domain = self.domain,
-            uri = self.uri,
         );
         self.conn.execute(
             "INSERT INTO auth_challenges
@@ -268,8 +324,8 @@ impl AuthStore {
                 chain_id,
                 nonce,
                 message,
-                self.domain,
-                self.uri,
+                domain,
+                uri,
                 now,
                 now + CHALLENGE_TTL_MS
             ],
@@ -282,8 +338,8 @@ impl AuthStore {
             nonce,
             message: Some(message),
             payload: None,
-            domain: self.domain.clone(),
-            uri: self.uri.clone(),
+            domain: domain.to_owned(),
+            uri: uri.to_owned(),
             issued_at,
             expires_at,
         })
@@ -325,13 +381,13 @@ impl AuthStore {
         })
     }
 
-    pub fn verify_evm(
+    pub fn prepare_evm_auth(
         &self,
         challenge_id: &str,
         message: &str,
         signature: &str,
         link_token: Option<&str>,
-    ) -> Result<AuthOutcome, AuthError> {
+    ) -> Result<PreparedEvmAuth, AuthError> {
         let challenge = self.challenge(challenge_id, WalletNetwork::Evm)?;
         let now = now_ms()?;
         ensure_fresh(&challenge, now)?;
@@ -349,18 +405,66 @@ impl AuthStore {
         {
             return Err(AuthError::InvalidMessage);
         }
-        if evm::recover_address(message, signature)? != expected_address {
+        let eoa_valid = evm::recover_address(message, signature)
+            .map(|recovered| recovered == expected_address)
+            .unwrap_or(false);
+        Ok(PreparedEvmAuth {
+            challenge_id: challenge_id.to_owned(),
+            address: expected_address.to_owned(),
+            message: message.to_owned(),
+            signature: signature.to_owned(),
+            chain_id: parsed.chain_id,
+            expires_at_ms: challenge.expires_at_ms,
+            link_token: link_token.map(str::to_owned),
+            eoa_valid,
+        })
+    }
+
+    /// Complete an EOA login without network access. Smart-account callers must
+    /// use `verify_erc1271` followed by `complete_evm_contract` instead.
+    pub fn verify_evm(
+        &self,
+        challenge_id: &str,
+        message: &str,
+        signature: &str,
+        link_token: Option<&str>,
+    ) -> Result<AuthOutcome, AuthError> {
+        let prepared = self.prepare_evm_auth(challenge_id, message, signature, link_token)?;
+        self.complete_evm(prepared)
+    }
+
+    pub fn complete_evm(&self, prepared: PreparedEvmAuth) -> Result<AuthOutcome, AuthError> {
+        if !prepared.eoa_valid {
             return Err(AuthError::InvalidSignature);
         }
-        let wallet_key = format!("evm:{expected_address}");
+        self.complete_prepared_evm(prepared)
+    }
+
+    pub fn complete_evm_contract(
+        &self,
+        prepared: PreparedEvmAuth,
+        proof: EvmContractProof,
+    ) -> Result<AuthOutcome, AuthError> {
+        if proof.challenge_id != prepared.challenge_id {
+            return Err(AuthError::InvalidChallenge);
+        }
+        self.complete_prepared_evm(prepared)
+    }
+
+    fn complete_prepared_evm(&self, prepared: PreparedEvmAuth) -> Result<AuthOutcome, AuthError> {
+        let now = now_ms()?;
+        if prepared.expires_at_ms <= now {
+            return Err(AuthError::ChallengeExpired);
+        }
+        let wallet_key = format!("evm:{}", prepared.address);
         self.complete_auth(
-            challenge_id,
+            &prepared.challenge_id,
             wallet_key,
             WalletNetwork::Evm,
-            expected_address.to_owned(),
-            parsed.chain_id,
+            prepared.address,
+            prepared.chain_id,
             None,
-            link_token,
+            prepared.link_token.as_deref(),
             now,
         )
     }
@@ -492,6 +596,21 @@ impl AuthStore {
         let profile_id = profile_id_for_session(&self.conn, token, now)?
             .ok_or(AuthError::InvalidSession)?;
         self.profile(&profile_id)
+    }
+
+    pub fn resume_auth_session(&self, token: &str) -> Result<AuthOutcome, AuthError> {
+        let now = now_ms()?;
+        let profile_id = profile_id_for_session(&self.conn, token, now)?
+            .ok_or(AuthError::InvalidSession)?;
+        let expires_at_ms = session_expiry(&self.conn, token)?
+            .filter(|expires| *expires > now)
+            .ok_or(AuthError::InvalidSession)?;
+        Ok(AuthOutcome {
+            token: token.to_owned(),
+            expires_at_ms,
+            profile: self.profile(&profile_id)?,
+            linked_existing_profile: false,
+        })
     }
 
     pub fn logout(&self, token: &str) -> Result<(), AuthError> {
@@ -975,6 +1094,100 @@ mod tests {
         assert!(matches!(
             store.verify_evm(&challenge.id, &message, &signature, None),
             Err(AuthError::ChallengeExpired)
+        ));
+    }
+
+    #[test]
+    fn unsupported_evm_chain_is_rejected_before_signing() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let (_, address) = evm_key(40);
+        assert!(matches!(
+            store.create_evm_challenge(&address, 999_999),
+            Err(AuthError::InvalidChain)
+        ));
+    }
+
+    #[test]
+    fn restored_session_contains_token_and_expires() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let (key, address) = evm_key(41);
+        let challenge = store.create_evm_challenge(&address, 1).unwrap();
+        let message = challenge.message.clone().unwrap();
+        let signature = sign_evm(&key, &message);
+        let login = store.verify_evm(&challenge.id, &message, &signature, None).unwrap();
+        let restored = store.resume_auth_session(&login.token).unwrap();
+        assert_eq!(restored.token, login.token);
+        assert_eq!(restored.profile.id, login.profile.id);
+        assert_eq!(restored.expires_at_ms, login.expires_at_ms);
+        store.conn.execute(
+            "UPDATE auth_sessions SET expires_at_ms = 0 WHERE token_hash = ?1",
+            [token_hash(&login.token)],
+        ).unwrap();
+        assert!(matches!(
+            store.resume_auth_session(&login.token),
+            Err(AuthError::InvalidSession)
+        ));
+    }
+
+    #[test]
+    fn session_survives_database_reopen() {
+        let path = std::env::temp_dir().join(format!("growl-auth-{}.db", random_hex(8)));
+        let (token, profile_id) = {
+            let store = AuthStore::open(&path).unwrap();
+            let (key, address) = evm_key(43);
+            let challenge = store.create_evm_challenge(&address, 1).unwrap();
+            let message = challenge.message.clone().unwrap();
+            let signature = sign_evm(&key, &message);
+            let login = store.verify_evm(&challenge.id, &message, &signature, None).unwrap();
+            (login.token, login.profile.id)
+        };
+
+        let reopened = AuthStore::open(&path).unwrap();
+        let restored = reopened.resume_auth_session(&token).unwrap();
+        assert_eq!(restored.token, token);
+        assert_eq!(restored.profile.id, profile_id);
+        drop(reopened);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
+    }
+
+    #[test]
+    fn loopback_siwe_binds_the_actual_browser_authority() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let (key, address) = evm_key(44);
+        let domain = "127.0.0.1:32123";
+        let uri = "http://127.0.0.1:32123/random-secret";
+        let challenge = store
+            .create_evm_challenge_with_origin(&address, 1, domain, uri)
+            .unwrap();
+        let message = challenge.message.clone().unwrap();
+        assert!(message.starts_with("127.0.0.1:32123 wants you to sign in"));
+        assert!(message.contains(&format!("URI: {uri}")));
+        let signature = sign_evm(&key, &message);
+        assert!(store.verify_evm(&challenge.id, &message, &signature, None).is_ok());
+
+        let challenge = store
+            .create_evm_challenge_with_origin(&address, 1, domain, uri)
+            .unwrap();
+        let substituted = challenge.message.unwrap().replace(domain, "evil.app");
+        let signature = sign_evm(&key, &substituted);
+        assert!(matches!(
+            store.verify_evm(&challenge.id, &substituted, &signature, None),
+            Err(AuthError::InvalidMessage)
+        ));
+    }
+
+    #[test]
+    fn siwe_domain_substitution_is_rejected() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let (key, address) = evm_key(42);
+        let challenge = store.create_evm_challenge(&address, 1).unwrap();
+        let message = challenge.message.unwrap().replacen("growl.app", "evil.app", 1);
+        let signature = sign_evm(&key, &message);
+        assert!(matches!(
+            store.verify_evm(&challenge.id, &message, &signature, None),
+            Err(AuthError::InvalidMessage)
         ));
     }
 }

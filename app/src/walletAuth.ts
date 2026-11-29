@@ -1,8 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
 import { TonConnectUI } from "@tonconnect/ui";
-import EthereumProvider from "@walletconnect/ethereum-provider";
 import { createWalletClient, custom } from "viem";
+import type { EIP1193Provider } from "viem";
 import { arbitrum, base, bsc, mainnet, optimism, polygon } from "viem/chains";
+import { connectEvmWallet, selectEvmWallet } from "./evmWallet";
+import type { EvmWallet } from "./evmWallet";
+
+export { discoverEvmWallets, subscribeEvmWallets } from "./evmWallet";
+export type { EvmWallet, EvmWalletInfo } from "./evmWallet";
 
 export type WalletNetwork = "evm" | "ton";
 
@@ -41,12 +46,15 @@ interface TonProof {
   signature: string;
 }
 
-const APP_URL = import.meta.env.VITE_APP_URL || "https://growl.app";
-const PROJECT_ID = import.meta.env.VITE_WALLETCONNECT_PROJECT_ID || "";
-const TON_MANIFEST_URL = import.meta.env.VITE_TON_MANIFEST_URL || "";
+const APP_URL = (import.meta.env.VITE_APP_URL?.trim() || "https://growl.app").replace(/\/+$/, "");
+const TON_MANIFEST_URL = import.meta.env.VITE_TON_MANIFEST_URL?.trim()
+  || `${APP_URL}/tonconnect-manifest.json`;
 const CHAINS = [mainnet, polygon, bsc, base, arbitrum, optimism];
 
-let evmProvider: EthereumProvider | null = null;
+export type AuthStage = "connecting" | "browser" | "signing" | "verifying";
+type AuthProgress = (stage: AuthStage) => void;
+
+let activeEvmWallet: EvmWallet | null = null;
 let tonUi: TonConnectUI | null = null;
 
 function ensureDesktop() {
@@ -55,71 +63,74 @@ function ensureDesktop() {
   }
 }
 
-export async function getEvmProvider(): Promise<EthereumProvider> {
-  if (evmProvider) return evmProvider;
-  if (!PROJECT_ID) {
-    throw new Error("Не задан VITE_WALLETCONNECT_PROJECT_ID. Добавьте публичный Project ID в app/.env.");
+export async function getEvmProvider(): Promise<EIP1193Provider> {
+  const wallet = activeEvmWallet ?? await selectEvmWallet();
+  if (!wallet) {
+    throw new Error("EVM-провайдер недоступен в Tauri WebView. Подпись и платежи через браузерный мост разделены; для этой операции подключите провайдер непосредственно в Growl.");
   }
-  evmProvider = await EthereumProvider.init({
-    projectId: PROJECT_ID,
-    chains: [mainnet.id],
-    optionalChains: CHAINS.slice(1).map((chain) => chain.id),
-    methods: [
-      "personal_sign", "eth_accounts", "eth_requestAccounts", "eth_chainId",
-      "eth_sendTransaction", "eth_call", "eth_getTransactionReceipt", "wallet_switchEthereumChain",
-    ],
-    events: ["accountsChanged", "chainChanged"],
-    showQrModal: true,
-    metadata: {
-      name: "Growl",
-      description: "Децентрализованный P2P-маркетплейс цифрового контента",
-      url: APP_URL,
-      icons: [`${APP_URL}/icon.svg`],
-    },
-  });
-  return evmProvider;
+  activeEvmWallet = wallet;
+  return wallet.provider;
 }
 
-export async function connectEvm(token?: string): Promise<AuthOutcome> {
+export async function connectEvm(
+  token?: string,
+  onProgress?: AuthProgress,
+  rdns?: string,
+): Promise<AuthOutcome> {
   ensureDesktop();
-  const provider = await getEvmProvider();
-  if (!provider.connected || provider.accounts.length === 0) {
-    await provider.connect();
+  onProgress?.("connecting");
+  const wallet = await selectEvmWallet(rdns);
+  if (!wallet) {
+    // System WebViews do not normally contain the user's browser extensions.
+    // The local Rust bridge opens the real browser; only a SIWE signature comes
+    // back to Growl, never a key, seed phrase, or wallet session credential.
+    onProgress?.("browser");
+    return invoke<AuthOutcome>("connect_evm_browser", { token: token ?? null });
   }
-  const chainId = provider.chainId;
-  const address = provider.accounts[0];
-  if (!address) throw new Error("Кошелёк не предоставил адрес.");
+  const connected = await connectEvmWallet(wallet);
+  const { address, chainId, provider } = connected;
   const challenge = await invoke<AuthChallenge>("create_evm_challenge", {
     address,
     chainId,
   });
   if (!challenge.message) throw new Error("Backend не создал SIWE-сообщение.");
+  onProgress?.("signing");
   const chain = CHAINS.find((item) => item.id === chainId) ?? mainnet;
   const client = createWalletClient({ chain, transport: custom(provider) });
   const signature = await client.signMessage({
     account: address as `0x${string}`,
     message: challenge.message,
   });
-  return invoke<AuthOutcome>("verify_evm", {
+  onProgress?.("verifying");
+  const outcome = await invoke<AuthOutcome>("verify_evm", {
     challengeId: challenge.id,
     message: challenge.message,
     signature,
     token: token ?? null,
   });
+  activeEvmWallet = wallet;
+  return outcome;
 }
 
 export async function getTonUi(): Promise<TonConnectUI> {
   if (tonUi) return tonUi;
-  if (!TON_MANIFEST_URL) {
-    throw new Error("Не задан VITE_TON_MANIFEST_URL. Добавьте публичный URL tonconnect-manifest.json в app/.env.");
+  let manifestUrl: URL;
+  try {
+    manifestUrl = new URL(TON_MANIFEST_URL);
+  } catch {
+    throw new Error("VITE_TON_MANIFEST_URL должен содержать публичный HTTPS-адрес tonconnect-manifest.json.");
   }
-  tonUi = new TonConnectUI({ manifestUrl: TON_MANIFEST_URL });
+  if (manifestUrl.protocol !== "https:") {
+    throw new Error("TON Connect требует публичный HTTPS-адрес tonconnect-manifest.json.");
+  }
+  tonUi = new TonConnectUI({ manifestUrl: manifestUrl.toString() });
   await tonUi.connectionRestored;
   return tonUi;
 }
 
-export async function connectTon(token?: string): Promise<AuthOutcome> {
+export async function connectTon(token?: string, onProgress?: AuthProgress): Promise<AuthOutcome> {
   ensureDesktop();
+  onProgress?.("connecting");
   const ui = await getTonUi();
   if (ui.connected) await ui.disconnect();
   const challenge = await invoke<AuthChallenge>("create_ton_challenge");
@@ -131,11 +142,14 @@ export async function connectTon(token?: string): Promise<AuthOutcome> {
 
   return new Promise<AuthOutcome>((resolve, reject) => {
     let settled = false;
+    let authenticating = false;
     let unsubscribeStatus = () => {};
     let unsubscribeModal = () => {};
+    let unsubscribeSingleWalletModal = () => {};
     const cleanup = () => {
       unsubscribeStatus();
       unsubscribeModal();
+      unsubscribeSingleWalletModal();
       ui.setConnectRequestParameters(undefined);
     };
     const fail = (error: unknown) => {
@@ -150,13 +164,23 @@ export async function connectTon(token?: string): Promise<AuthOutcome> {
       cleanup();
       resolve(outcome);
     };
+    const cancelled = (state: { status: string; closeReason?: string | null }) => {
+      if (state.status === "closed" && state.closeReason === "action-cancelled") {
+        fail(new Error("Подключение TON отменено."));
+      }
+    };
 
     unsubscribeStatus = ui.onStatusChange((wallet) => {
-      if (!wallet || settled) return;
+      if (!wallet || settled || authenticating) return;
+      authenticating = true;
       void (async () => {
+        onProgress?.("verifying");
         const reply = wallet.connectItems?.tonProof;
-        if (!reply || !("proof" in reply)) {
+        if (!reply) {
           throw new Error("Кошелёк не вернул ton_proof. Выберите кошелёк с поддержкой TON Proof.");
+        }
+        if ("error" in reply) {
+          throw new Error(reply.error.message || "Кошелёк отклонил запрос TON Proof.");
         }
         if (!wallet.account.publicKey) {
           throw new Error("Кошелёк не предоставил публичный ключ для сверки с StateInit.");
@@ -176,18 +200,15 @@ export async function connectTon(token?: string): Promise<AuthOutcome> {
         succeed(outcome);
       })().catch(fail);
     }, fail);
-    unsubscribeModal = ui.onModalStateChange((state) => {
-      if (state.status === "closed" && state.closeReason === "action-cancelled") {
-        fail(new Error("Подключение TON отменено."));
-      }
-    });
+    unsubscribeModal = ui.onModalStateChange(cancelled);
+    unsubscribeSingleWalletModal = ui.onSingleWalletModalStateChange(cancelled);
     void ui.openModal().catch(fail);
   });
 }
 
-export function resumeAuth(token: string): Promise<Web3Profile> {
+export function restoreAuth(): Promise<AuthOutcome | null> {
   ensureDesktop();
-  return invoke<Web3Profile>("resume_session", { token });
+  return invoke<AuthOutcome | null>("resume_stored_session");
 }
 
 export async function logoutAuth(token: string): Promise<void> {

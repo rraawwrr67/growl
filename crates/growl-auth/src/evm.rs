@@ -69,6 +69,15 @@ pub(crate) fn normalize_address(address: &str) -> Result<String, AuthError> {
     Ok(format!("0x{}", body.to_ascii_lowercase()))
 }
 
+pub(crate) fn personal_digest(message: &str) -> [u8; 32] {
+    let prefix = format!("\x19Ethereum Signed Message:\n{}", message.len());
+    Keccak256::new()
+        .chain_update(prefix.as_bytes())
+        .chain_update(message.as_bytes())
+        .finalize()
+        .into()
+}
+
 /// Verify an EIP-191 personal_sign signature and recover its secp256k1 address.
 pub(crate) fn recover_address(message: &str, signature: &str) -> Result<String, AuthError> {
     let signature = signature
@@ -86,11 +95,7 @@ pub(crate) fn recover_address(message: &str, signature: &str) -> Result<String, 
     let signature = Signature::from_slice(&bytes[..64]).map_err(|_| AuthError::InvalidSignature)?;
     let recovery_id = RecoveryId::from_byte(recovery).ok_or(AuthError::InvalidSignature)?;
 
-    let prefix = format!("\x19Ethereum Signed Message:\n{}", message.len());
-    let digest = Keccak256::new()
-        .chain_update(prefix.as_bytes())
-        .chain_update(message.as_bytes())
-        .finalize();
+    let digest = personal_digest(message);
     let key = VerifyingKey::recover_from_prehash(&digest, &signature, recovery_id)
         .map_err(|_| AuthError::InvalidSignature)?;
     let public_key = key.to_encoded_point(false);

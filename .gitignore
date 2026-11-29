@@ -9,6 +9,7 @@ contracts/evm/cache/
 **/.env.*
 !**/.env.example
 growl-data/
+.tools/
 .kimi-input/
 *.part
 .DS_Store

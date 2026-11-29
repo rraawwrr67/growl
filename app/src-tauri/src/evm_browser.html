@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Growl — подключение EVM-кошелька</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #100d19; color: #f4efff; }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px; }
+    main { width: min(100%, 480px); padding: 30px; border: 1px solid #413654; border-radius: 22px; background: #1b1628; box-shadow: 0 24px 80px #0008; }
+    h1 { margin: 0 0 10px; font-size: 25px; }
+    p { color: #b8accb; line-height: 1.55; }
+    .local { color: #ae91f4; font-size: 12px; letter-spacing: .04em; text-transform: uppercase; }
+    #wallets { display: grid; gap: 10px; margin: 24px 0 14px; }
+    button { width: 100%; min-height: 48px; padding: 12px 16px; border: 1px solid #514063; border-radius: 12px; color: inherit; background: #282035; font: inherit; cursor: pointer; }
+    button:hover:not(:disabled) { border-color: #a479f0; background: #332645; }
+    button:disabled { cursor: default; opacity: .6; }
+    .wallet { display: grid; grid-template-columns: 32px 1fr; gap: 12px; align-items: center; text-align: left; }
+    .wallet img { width: 32px; height: 32px; border-radius: 8px; }
+    .wallet strong, .wallet small { display: block; }
+    .wallet small { margin-top: 3px; color: #b8accb; font-size: 11px; }
+    #connect { border: 0; background: #8654d8; font-weight: 700; }
+    #cancel { margin-top: 9px; color: #b8accb; background: transparent; }
+    #status { min-height: 48px; margin: 16px 0 0; font-size: 13px; }
+    #error { color: #ff9eae; }
+    [hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+<main>
+  <span class="local">Локальное подключение · 127.0.0.1</span>
+  <h1>Подключите кошелёк к Growl</h1>
+  <p>Выберите установленное расширение и подпишите одноразовое SIWE-сообщение. Growl получит только адрес и подпись — не ключи и не seed-фразу.</p>
+  <div id="wallets" role="group" aria-label="Обнаруженные EVM-кошельки"></div>
+  <p id="empty">Ищем кошельки через EIP-6963…</p>
+  <button id="refresh" type="button" hidden>Повторить обнаружение</button>
+  <button id="connect" type="button" disabled>Подключить выбранный кошелёк</button>
+  <button id="cancel" type="button">Отмена</button>
+  <p id="status" aria-live="polite"></p>
+  <p id="error" role="alert"></p>
+</main>
+<script>
+(() => {
+  "use strict";
+  const prefix = "/__BRIDGE_SECRET__";
+  const providers = new Map();
+  const wallets = document.getElementById("wallets");
+  const empty = document.getElementById("empty");
+  const refresh = document.getElementById("refresh");
+  const connect = document.getElementById("connect");
+  const cancel = document.getElementById("cancel");
+  const status = document.getElementById("status");
+  const error = document.getElementById("error");
+  let selected = null;
+  let settled = false;
+
+  function list() {
+    if (providers.size) return [...providers.values()];
+    if (window.ethereum && typeof window.ethereum.request === "function") {
+      const provider = window.ethereum;
+      return [{
+        info: {
+          uuid: "legacy-window-ethereum",
+          name: provider.isRabby ? "Rabby" : provider.isMetaMask ? "MetaMask" : "Browser wallet",
+          icon: "",
+          rdns: provider.isRabby ? "io.rabby" : provider.isMetaMask ? "io.metamask" : "legacy.injected"
+        },
+        provider
+      }];
+    }
+    return [];
+  }
+
+  function render() {
+    wallets.replaceChildren();
+    const available = list();
+    if (selected && !available.some(item => item.info.uuid === selected.info.uuid)) selected = null;
+    if (!selected && available.length === 1) selected = available[0];
+    for (const item of available) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "wallet";
+      button.setAttribute("aria-pressed", String(selected?.info.uuid === item.info.uuid));
+      if (item.info.icon.startsWith("data:image/")) {
+        const icon = document.createElement("img");
+        icon.src = item.info.icon;
+        icon.alt = "";
+        button.append(icon);
+      } else {
+        button.append(document.createElement("span"));
+      }
+      const copy = document.createElement("span");
+      const name = document.createElement("strong");
+      name.textContent = item.info.name;
+      const rdns = document.createElement("small");
+      rdns.textContent = item.info.rdns;
+      copy.append(name, rdns);
+      button.append(copy);
+      button.addEventListener("click", () => { selected = item; render(); });
+      wallets.append(button);
+    }
+    empty.hidden = available.length > 0;
+    empty.textContent = available.length ? "" : "EVM-кошелёк не обнаружен. Установите и разблокируйте MetaMask или Rabby в этом браузере, затем повторите обнаружение.";
+    refresh.hidden = available.length > 0;
+    connect.disabled = settled || !selected;
+  }
+
+  function announce(event) {
+    const detail = event.detail;
+    if (!detail?.info?.uuid || !detail.info.name || !detail.info.rdns || typeof detail.provider?.request !== "function") return;
+    providers.set(detail.info.uuid, detail);
+    render();
+  }
+  window.addEventListener("eip6963:announceProvider", announce);
+  window.dispatchEvent(new Event("eip6963:requestProvider"));
+  render();
+
+  refresh.addEventListener("click", () => {
+    window.dispatchEvent(new Event("eip6963:requestProvider"));
+    render();
+  });
+
+  async function post(path, body) {
+    const response = await fetch(`${prefix}/${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || `HTTP ${response.status}`);
+    return result;
+  }
+
+  function readable(value) {
+    if (value?.code === 4001 || /reject|denied|cancel/i.test(value?.message || "")) {
+      return "Запрос отклонён или отменён. Вход не выполнен.";
+    }
+    return value?.message || String(value);
+  }
+
+  async function finishWithError(value) {
+    if (settled) return;
+    settled = true;
+    const message = readable(value);
+    error.textContent = message;
+    status.textContent = "Вернитесь в Growl. Эту вкладку можно закрыть.";
+    connect.disabled = true;
+    cancel.disabled = true;
+    refresh.disabled = true;
+    try { await post("cancel", { message }); } catch { /* Growl also has a timeout. */ }
+  }
+
+  connect.addEventListener("click", async () => {
+    if (!selected || settled) return;
+    connect.disabled = true;
+    refresh.disabled = true;
+    error.textContent = "";
+    try {
+      status.textContent = "Подтвердите доступ к адресу в кошельке…";
+      const accounts = await selected.provider.request({ method: "eth_requestAccounts" });
+      const address = accounts?.[0];
+      if (typeof address !== "string" || !address) throw new Error("Кошелёк не предоставил адрес.");
+      const chainHex = await selected.provider.request({ method: "eth_chainId" });
+      const chainId = typeof chainHex === "string" && /^0x[0-9a-f]+$/i.test(chainHex)
+        ? Number.parseInt(chainHex.slice(2), 16)
+        : Number.NaN;
+      if (!Number.isSafeInteger(chainId) || chainId <= 0) throw new Error("Кошелёк вернул некорректный chain ID.");
+      const challenge = await post("challenge", { address, chainId });
+      status.textContent = "Подпишите SIWE-сообщение. Это не транзакция и не разрешение на списание.";
+      const signature = await selected.provider.request({
+        method: "personal_sign",
+        params: [challenge.message, address]
+      });
+      status.textContent = "Growl локально проверяет подпись…";
+      await post("verify", { challengeId: challenge.id, message: challenge.message, signature });
+      settled = true;
+      status.textContent = "Готово. Вернитесь в Growl — эту вкладку можно закрыть.";
+      cancel.disabled = true;
+    } catch (value) {
+      await finishWithError(value);
+    }
+  });
+
+  cancel.addEventListener("click", () => { void finishWithError(new Error("Подключение отменено пользователем.")); });
+})();
+</script>
+</body>
+</html>

@@ -1163,40 +1163,40 @@ function GrowlApp({
 
 export { GrowlApp };
 
-const AUTH_TOKEN_KEY = "growl.web3.session";
+const LEGACY_AUTH_TOKEN_KEY = "growl.web3.session";
 
 export default function App() {
   const t = useTranslation();
-  const [token, setToken] = useState<string | null>(() => localStorage.getItem(AUTH_TOKEN_KEY));
+  const [token, setToken] = useState<string | null>(null);
   const [walletProfile, setWalletProfile] = useState<Web3Profile | null>(null);
-  const [restoring, setRestoring] = useState(Boolean(token));
+  const [restoring, setRestoring] = useState(isTauri);
 
   useEffect(() => {
-    if (!token || walletProfile) {
-      setRestoring(false);
-      return;
-    }
+    // Session secrets live only in the OS credential store. Remove the token
+    // persisted by older versions instead of restoring it from WebView storage.
+    localStorage.removeItem(LEGACY_AUTH_TOKEN_KEY);
+    if (!isTauri) return;
     let active = true;
-    setRestoring(true);
     void import("./walletAuth")
-      .then(({ resumeAuth }) => resumeAuth(token))
-      .then((profile) => {
-        if (active) setWalletProfile(profile);
+      .then(({ restoreAuth }) => restoreAuth())
+      .then((outcome) => {
+        if (active && outcome) {
+          // Persistent secrets stay in the OS keychain; the token exists in
+          // WebView memory only for the current application process.
+          setToken(outcome.token);
+          setWalletProfile(outcome.profile);
+        }
       })
-      .catch(() => {
-        localStorage.removeItem(AUTH_TOKEN_KEY);
-        if (active) setToken(null);
-      })
+      .catch(() => undefined)
       .finally(() => {
         if (active) setRestoring(false);
       });
     return () => {
       active = false;
     };
-  }, [token, walletProfile]);
+  }, []);
 
   const authenticated = (outcome: AuthOutcome) => {
-    if (isTauri) localStorage.setItem(AUTH_TOKEN_KEY, outcome.token);
     setToken(outcome.token);
     setWalletProfile(outcome.profile);
   };
@@ -1207,7 +1207,6 @@ export default function App() {
         .then(({ logoutAuth }) => logoutAuth(token))
         .catch(() => undefined);
     }
-    localStorage.removeItem(AUTH_TOKEN_KEY);
     setWalletProfile(null);
     setToken(null);
   };

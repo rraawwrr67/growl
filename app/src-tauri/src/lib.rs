@@ -3,6 +3,9 @@
 //! The app always runs a P2P node in the background: it seeds every
 //! published file and serves download requests from the UI.
 
+mod evm_browser;
+
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -25,6 +28,7 @@ use growl_store::{FileRole, Store};
 struct AppState {
     store: growl_p2p::node::SharedStore,
     auth: Mutex<AuthStore>,
+    auth_evm_rpc_urls: HashMap<i64, String>,
     payments: growl_p2p::SharedPaymentStore,
     payment_config: PaymentConfig,
     node: tokio::sync::Mutex<Option<Node>>,
@@ -275,6 +279,49 @@ fn get_receipt_count(state: State<AppState>, root_hash: String) -> Result<usize,
     Ok(store.receipts_for(&root_hash).map_err(|e| e.to_string())?.len())
 }
 
+const SESSION_KEYRING_SERVICE: &str = "com.growl.app";
+const SESSION_KEYRING_ACCOUNT: &str = "web3-session-v1";
+
+fn session_entry() -> Result<keyring::Entry, String> {
+    keyring::Entry::new(SESSION_KEYRING_SERVICE, SESSION_KEYRING_ACCOUNT)
+        .map_err(|error| format!("system credential store is unavailable: {error}"))
+}
+
+fn persist_session(state: &AppState, token: &str) -> Result<(), String> {
+    let result = (|| {
+        let previous = stored_session_token()?;
+        session_entry()?
+            .set_password(token)
+            .map_err(|error| format!("could not save the session in the system credential store: {error}"))?;
+        if let Some(previous) = previous.filter(|previous| previous != token) {
+            let auth = state.auth.lock().map_err(|e| e.to_string())?;
+            auth.logout(&previous).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        if let Ok(auth) = state.auth.lock() {
+            let _ = auth.logout(token);
+        }
+    }
+    result
+}
+
+fn stored_session_token() -> Result<Option<String>, String> {
+    match session_entry()?.get_password() {
+        Ok(token) => Ok(Some(token)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => Err(format!("could not read the saved session: {error}")),
+    }
+}
+
+fn clear_stored_session() -> Result<(), String> {
+    match session_entry()?.delete_password() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => Err(format!("could not remove the saved session: {error}")),
+    }
+}
+
 #[tauri::command]
 fn create_evm_challenge(
     state: State<AppState>,
@@ -315,21 +362,53 @@ async fn sync_seeder_accounts(state: &State<'_, AppState>, accounts: SeederAccou
     }
 }
 
-#[tauri::command]
-async fn verify_evm(
-    state: State<'_, AppState>,
+async fn authenticate_evm(
+    app: &AppHandle,
     challenge_id: String,
     message: String,
     signature: String,
     token: Option<String>,
 ) -> Result<AuthOutcome, String> {
-    let outcome = {
+    let state = app.state::<AppState>();
+    let prepared = {
         let auth = state.auth.lock().map_err(|e| e.to_string())?;
-        auth.verify_evm(&challenge_id, &message, &signature, token.as_deref())
+        auth.prepare_evm_auth(&challenge_id, &message, &signature, token.as_deref())
             .map_err(|e| e.to_string())?
     };
+    let outcome = if prepared.is_eoa_valid() {
+        let auth = state.auth.lock().map_err(|e| e.to_string())?;
+        auth.complete_evm(prepared).map_err(|e| e.to_string())?
+    } else {
+        let chain_id = prepared.chain_id();
+        let rpc_url = state.auth_evm_rpc_urls.get(&chain_id).cloned()
+            .ok_or_else(|| growl_auth::AuthError::ContractVerificationUnavailable(chain_id).to_string())?;
+        let contract_proof = growl_auth::verify_erc1271(&rpc_url, &prepared).await
+            .map_err(|e| e.to_string())?;
+        let auth = state.auth.lock().map_err(|e| e.to_string())?;
+        auth.complete_evm_contract(prepared, contract_proof).map_err(|e| e.to_string())?
+    };
+    persist_session(&state, &outcome.token)?;
     sync_seeder_accounts(&state, seeder_accounts(&outcome.profile)).await;
     Ok(outcome)
+}
+
+#[tauri::command]
+async fn verify_evm(
+    app: AppHandle,
+    challenge_id: String,
+    message: String,
+    signature: String,
+    token: Option<String>,
+) -> Result<AuthOutcome, String> {
+    authenticate_evm(&app, challenge_id, message, signature, token).await
+}
+
+#[tauri::command]
+async fn connect_evm_browser(
+    app: AppHandle,
+    token: Option<String>,
+) -> Result<AuthOutcome, String> {
+    evm_browser::connect(app, token).await
 }
 
 #[tauri::command]
@@ -345,21 +424,32 @@ async fn verify_ton(
         auth.verify_ton(&challenge_id, &account, &proof, token.as_deref())
             .map_err(|e| e.to_string())?
     };
+    persist_session(&state, &outcome.token)?;
     sync_seeder_accounts(&state, seeder_accounts(&outcome.profile)).await;
     Ok(outcome)
 }
 
 #[tauri::command]
-async fn resume_session(
+async fn resume_stored_session(
     state: State<'_, AppState>,
-    token: String,
-) -> Result<Profile, String> {
-    let profile = {
-        let auth = state.auth.lock().map_err(|e| e.to_string())?;
-        auth.resume_session(&token).map_err(|e| e.to_string())?
+) -> Result<Option<AuthOutcome>, String> {
+    let Some(token) = stored_session_token()? else {
+        return Ok(None);
     };
-    sync_seeder_accounts(&state, seeder_accounts(&profile)).await;
-    Ok(profile)
+    let outcome = {
+        let auth = state.auth.lock().map_err(|e| e.to_string())?;
+        match auth.resume_auth_session(&token) {
+            Ok(outcome) => Some(outcome),
+            Err(growl_auth::AuthError::InvalidSession) => None,
+            Err(error) => return Err(error.to_string()),
+        }
+    };
+    if let Some(outcome) = &outcome {
+        sync_seeder_accounts(&state, seeder_accounts(&outcome.profile)).await;
+    } else {
+        clear_stored_session()?;
+    }
+    Ok(outcome)
 }
 
 #[tauri::command]
@@ -368,6 +458,7 @@ async fn logout(state: State<'_, AppState>, token: String) -> Result<(), String>
         let auth = state.auth.lock().map_err(|e| e.to_string())?;
         auth.logout(&token).map_err(|e| e.to_string())?;
     }
+    clear_stored_session()?;
     sync_seeder_accounts(&state, SeederAccounts::default()).await;
     Ok(())
 }
@@ -528,14 +619,24 @@ pub fn run() {
             let store = Store::open(&data_dir.join("state.db")).expect("open store");
             let store: growl_p2p::node::SharedStore = Arc::new(Mutex::new(store));
             let auth = AuthStore::open(&data_dir.join("auth.db")).expect("open auth store");
-            let auth = match (option_env!("GROWL_AUTH_DOMAIN"), option_env!("GROWL_AUTH_URI")) {
-                (Some(domain), Some(uri)) => auth.with_origin(domain, uri),
-                _ => auth,
-            };
+            let domain = std::env::var("GROWL_AUTH_DOMAIN").unwrap_or_else(|_| "growl.app".to_owned());
+            let uri = std::env::var("GROWL_AUTH_URI").unwrap_or_else(|_| "https://growl.app".to_owned());
+            assert!(!domain.trim().is_empty() && !domain.chars().any(char::is_whitespace), "invalid GROWL_AUTH_DOMAIN");
+            assert!(uri.starts_with("https://") || uri.starts_with("http://"), "GROWL_AUTH_URI must use HTTP(S)");
+            let auth = auth.with_origin(domain, uri);
             let payments = Arc::new(Mutex::new(
                 PaymentStore::open(&data_dir.join("payments.db")).expect("open payment store"),
             ));
             let payment_config = PaymentConfig::from_env().expect("valid payment configuration");
+            let mut auth_evm_rpc_urls = HashMap::from([(8453, payment_config.evm_rpc_url.clone())]);
+            if let Ok(value) = std::env::var("GROWL_AUTH_EVM_RPCS") {
+                let configured: HashMap<i64, String> = serde_json::from_str(&value)
+                    .expect("GROWL_AUTH_EVM_RPCS must be a JSON object of chain ID to RPC URL");
+                for (chain_id, rpc_url) in configured {
+                    assert!(rpc_url.starts_with("https://") || rpc_url.starts_with("http://"), "EVM auth RPC URLs must use HTTP(S)");
+                    auth_evm_rpc_urls.insert(chain_id, rpc_url);
+                }
+            }
 
             let node = tauri::async_runtime::block_on(Node::start(
                 store.clone(),
@@ -574,6 +675,7 @@ pub fn run() {
             app.manage(AppState {
                 store,
                 auth: Mutex::new(auth),
+                auth_evm_rpc_urls,
                 payments,
                 payment_config,
                 node: tokio::sync::Mutex::new(Some(node)),
@@ -597,8 +699,9 @@ pub fn run() {
             create_evm_challenge,
             create_ton_challenge,
             verify_evm,
+            connect_evm_browser,
             verify_ton,
-            resume_session,
+            resume_stored_session,
             logout,
             save_profile_settings,
             payment_catalog,

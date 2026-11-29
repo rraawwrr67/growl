@@ -2995,6 +2995,60 @@ button:not(:disabled):hover {
   background: var(--accent);
 }
 
+.evm-wallet-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.evm-wallet-choice {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) auto;
+  gap: 9px;
+  align-items: center;
+  min-height: 48px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 11px;
+  color: var(--text);
+  background: oklch(0.19 0.03 286 / 0.8);
+  text-align: left;
+}
+
+.evm-wallet-choice.selected {
+  border-color: oklch(0.66 0.17 293 / 0.72);
+  background: oklch(0.3 0.08 290 / 0.66);
+}
+
+.evm-wallet-choice img {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+}
+
+.evm-wallet-choice span {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+}
+
+.evm-wallet-choice strong,
+.evm-wallet-choice small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.evm-wallet-choice strong {
+  font-size: 12px;
+}
+
+.evm-wallet-choice small {
+  color: var(--text-secondary);
+  font-size: 9px;
+}
+
 .wallet-connect-button {
   display: inline-flex;
   width: 100%;
