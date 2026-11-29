@@ -12,6 +12,7 @@ import {
   Download,
   FileBox,
   FileUp,
+  Gamepad2,
   Heart,
   Hexagon,
   House,
@@ -95,7 +96,7 @@ interface LeaderboardEntry {
   isNewcomer: boolean;
 }
 
-type View = "home" | "library" | "payments" | "transfers" | "profile" | "rating";
+type View = "home" | "store" | "library" | "payments" | "transfers" | "profile" | "rating";
 type FileFilter = "all" | "seeding" | "downloading";
 
 interface Backend {
@@ -295,9 +296,10 @@ function mockBackend(): Backend {
 
 const NAV_ITEMS: { id: View; label: { ru: string; en: string }; icon: LucideIcon }[] = [
   { id: "home", label: { ru: "Главная", en: "Home" }, icon: House },
+  { id: "store", label: { ru: "Магазин", en: "Store" }, icon: Gamepad2 },
   { id: "library", label: { ru: "Библиотека", en: "Library" }, icon: BookOpen },
   { id: "payments", label: { ru: "Покупки", en: "Purchases" }, icon: CreditCard },
-  { id: "transfers", label: { ru: "Передачи", en: "Transfers" }, icon: ArrowDownUp },
+  { id: "transfers", label: { ru: "Загрузки", en: "Downloads" }, icon: ArrowDownUp },
   { id: "profile", label: { ru: "Профиль", en: "Profile" }, icon: CircleUserRound },
   { id: "rating", label: { ru: "Рейтинг", en: "Rating" }, icon: Trophy },
 ];
@@ -311,6 +313,13 @@ function formatSize(bytes: number): string {
     unit++;
   }
   return `${value.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`;
+}
+
+function formatGameCount(count: number, locale: string): string {
+  if (locale === "en-US") return `${count} ${count === 1 ? "game" : "games"}`;
+  const plural = new Intl.PluralRules("ru-RU").select(count);
+  const word = plural === "one" ? "игра" : plural === "few" ? "игры" : "игр";
+  return `${count} ${word}`;
 }
 
 function shortPeer(peer: string, head = 8, tail = 6): string {
@@ -332,7 +341,7 @@ function Brand() {
       </span>
       <span className="brand-copy">
         <strong>Growl</strong>
-        <small>Share. Seed. Earn.</small>
+        <small>Play. Share. Earn.</small>
       </span>
     </div>
   );
@@ -372,25 +381,31 @@ function Sidebar({
   activeView,
   onChange,
   profile,
+  walletProfile,
 }: {
   activeView: View;
   onChange: (view: View) => void;
   profile: SeederProfile | null;
+  walletProfile: Web3Profile;
 }) {
   const t = useTranslation();
+  const wallet = walletProfile.wallets[0];
   return (
     <aside className="sidebar">
       <Brand />
       <Navigation activeView={activeView} onChange={onChange} />
-      <div className="sidebar-reward">
-        <Coins size={20} aria-hidden="true" />
-        <span>{t("Баланс сидера", "Seeder balance")}</span>
-        <strong>{profile?.bonusBalance ?? 0}</strong>
-        <small>{t("бонусов за полезную раздачу", "bonuses for useful seeding")}</small>
-      </div>
+      <button type="button" className="sidebar-wallet" onClick={() => onChange("profile")} title={wallet?.address}>
+        <span className="sidebar-wallet-icon"><Wallet size={19} /></span>
+        <span className="sidebar-wallet-copy">
+          <small>{t("Авторизованный кошелёк", "Connected wallet")}</small>
+          <strong>{shortPeer(wallet?.address ?? profile?.peer ?? t("Не подключён", "Not connected"), 4, 4)}</strong>
+        </span>
+        <span className="sidebar-wallet-status" aria-label={t("Кошелёк подключён", "Wallet connected")} />
+        <span className="sidebar-wallet-balance"><Coins size={13} /> {profile?.bonusBalance.toLocaleString() ?? 0}</span>
+      </button>
       <div className="sidebar-foot">
         <ShieldCheck size={16} />
-        <span>{t("Только проверенные передачи", "Verified transfers only")}</span>
+        <span>{t("Проверенные игры и загрузки", "Verified games and downloads")}</span>
       </div>
     </aside>
   );
@@ -476,15 +491,15 @@ function DownloadForm({
     >
       <Link2 size={20} aria-hidden="true" />
       <div className="download-copy">
-        <strong>{t("Скачать по root hash", "Download by root hash")}</strong>
-        <span>{t("Проверим манифест и начнём передачу", "We will verify the manifest and start the transfer")}</span>
+        <strong>{t("Добавить игру по root hash", "Add a game by root hash")}</strong>
+        <span>{t("Проверим манифест и начнём загрузку", "We will verify the manifest and start the download")}</span>
       </div>
       <label className="download-input">
-        <span className="sr-only">{t("Root hash контента", "Content root hash")}</span>
+        <span className="sr-only">{t("Root hash игры", "Game root hash")}</span>
         <input
           value={value}
           onChange={(event) => onChange(event.target.value.trim())}
-          placeholder={t("Вставьте идентификатор контента", "Paste the content identifier")}
+          placeholder={t("Вставьте идентификатор игры", "Paste the game identifier")}
           spellCheck={false}
         />
       </label>
@@ -519,14 +534,12 @@ function HomeView({
   profile,
   onNavigate,
   onDownload,
-  onCopy,
 }: {
   files: FileInfo[];
   peers: string[];
   profile: SeederProfile | null;
   onNavigate: (view: View) => void;
   onDownload: (rootHash: string) => void;
-  onCopy: (rootHash: string) => void;
 }) {
   const { locale } = useLanguage();
   const t = useTranslation();
@@ -540,12 +553,12 @@ function HomeView({
       "PEAK is a co-op climbing game where the slightest mistake can cost your life. Alone or with a group, your only hope of rescue is to scale the mountain at its center. Do you have what it takes to reach the PEAK?",
     )
     : t(
-      "Откройте проверенную раздачу, продолжите загрузку или поделитесь контентом с другими участниками сети.",
-      "Open a verified transfer, resume a download, or share content with other network members.",
+      "Откройте проверенную игру, продолжите загрузку или помогите другим игрокам получить её быстрее.",
+      "Open a verified game, resume a download, or help other players get it faster.",
     );
 
   if (!featured) {
-    return <div className="home-empty"><EmptyState title={t("Добавьте первое обновление", "Add your first update")} copy={t("Опубликуйте файл, чтобы начать раздачу и получать бонусы.", "Publish a file to start seeding and earning bonuses.")} /></div>;
+    return <div className="home-empty"><EmptyState title={t("Добавьте первую игру", "Add your first game")} copy={t("Добавьте игру в библиотеку, чтобы начать раздачу и получать бонусы.", "Add a game to your library to start seeding and earning bonuses.")} /></div>;
   }
 
   return (
@@ -599,22 +612,22 @@ function HomeView({
                   type="button"
                   className="home-discovery-card"
                   key={file.rootHash}
-                  onClick={() => file.role === "downloading" ? onDownload(file.rootHash) : onCopy(file.rootHash)}
-                  title={file.role === "downloading" ? t(`Продолжить загрузку ${file.name}`, `Resume downloading ${file.name}`) : t(`Копировать root hash ${file.name}`, `Copy root hash for ${file.name}`)}
+                  onClick={() => file.role === "downloading" ? onDownload(file.rootHash) : onNavigate("store")}
+                  title={file.role === "downloading" ? t(`Продолжить загрузку ${file.name}`, `Resume downloading ${file.name}`) : t(`Открыть ${file.name} в магазине`, `Open ${file.name} in the store`)}
                 >
-                  {artwork ? <img src={artwork} alt="" /> : <span className="home-discovery-fallback"><FileBox size={26} /></span>}
+                  {artwork ? <img src={artwork} alt="" /> : <span className="home-discovery-fallback"><Gamepad2 size={26} /></span>}
                   <span className="home-discovery-copy">
-                    <small>{file.role === "downloading" ? t(`${progress}% загружено`, `${progress}% downloaded`) : t("Готово к раздаче", "Ready to seed")}</small>
+                    <small>{file.role === "downloading" ? t(`${progress}% загружено`, `${progress}% downloaded`) : t("Доступно в библиотеке", "Available in your library")}</small>
                     <strong>{file.name}</strong>
                     <span>{formatSize(file.size)}</span>
                   </span>
-                  <FileBox className="home-discovery-platform" size={14} aria-hidden="true" />
+                  <Gamepad2 className="home-discovery-platform" size={14} aria-hidden="true" />
                 </button>
               );
             })}
           </div>
-          <button type="button" className="home-discover-more" onClick={() => onNavigate("library")}>
-            {t("Смотреть все", "View all")} <ChevronRight size={15} />
+          <button type="button" className="home-discover-more" onClick={() => onNavigate("store")}>
+            {t("Открыть магазин", "Explore store")} <ChevronRight size={15} />
           </button>
         </aside>
       </div>
@@ -626,53 +639,275 @@ function HomeView({
   );
 }
 
+function StoreView({
+  files,
+  query,
+  onDownload,
+  onOpenLibrary,
+}: {
+  files: FileInfo[];
+  query: string;
+  onDownload: (rootHash: string) => void;
+  onOpenLibrary: () => void;
+}) {
+  const { locale } = useLanguage();
+  const t = useTranslation();
+  const normalizedQuery = query.trim().toLowerCase();
+  const games = files.filter((file) => !normalizedQuery || file.name.toLowerCase().includes(normalizedQuery));
+
+  return (
+    <section className="store-view" aria-labelledby="store-title">
+      <div className="page-heading">
+        <div>
+          <h1 id="store-title">{t("Магазин игр", "Game store")}</h1>
+          <p>{t("Находите игры и загружайте их через проверенную сеть Growl", "Discover games and download them through Growl's verified network")}</p>
+        </div>
+        <span className="quiet-stat">{formatGameCount(games.length, locale)}</span>
+      </div>
+      {games.length === 0 ? (
+        <EmptyState
+          title={t("Игры не найдены", "No games found")}
+          copy={t("Измените поисковый запрос или добавьте игру по root hash в библиотеке.", "Try another search or add a game by root hash in your library.")}
+        />
+      ) : (
+        <div className="store-grid">
+          {games.map((file) => {
+            const artwork = HOME_ARTWORK[file.name.toLowerCase()];
+            const downloading = file.role === "downloading";
+            const progress = progressOf(file);
+            return (
+              <article className="store-game" key={file.rootHash}>
+                <div className="store-game-art">
+                  {artwork ? <img src={artwork} alt="" /> : <span><Gamepad2 size={34} /></span>}
+                  <span className={downloading ? "store-game-state downloading" : "store-game-state"}>
+                    {downloading ? t(`${progress}% загружено`, `${progress}% downloaded`) : t("Проверено сетью", "Network verified")}
+                  </span>
+                </div>
+                <div className="store-game-copy">
+                  <div>
+                    <h2>{file.name}</h2>
+                    <p>{formatSize(file.size)} · Growl P2P</p>
+                  </div>
+                  <button
+                    type="button"
+                    className={downloading ? "primary-button" : "secondary-button"}
+                    onClick={() => downloading ? onDownload(file.rootHash) : onOpenLibrary()}
+                  >
+                    {downloading ? <Play size={16} /> : <BookOpen size={16} />}
+                    {downloading ? t("Продолжить", "Resume") : t("В библиотеке", "In library")}
+                  </button>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      )}
+    </section>
+  );
+}
+
 function LibraryView({
   files,
+  allFiles,
+  peers,
   filter,
   onFilter,
   downloadHash,
   onDownloadHash,
   onDownload,
   onCopy,
+  onOpenStore,
 }: {
   files: FileInfo[];
+  allFiles: FileInfo[];
+  peers: string[];
   filter: FileFilter;
   onFilter: (filter: FileFilter) => void;
   downloadHash: string;
   onDownloadHash: (value: string) => void;
   onDownload: (rootHash: string) => void;
   onCopy: (rootHash: string) => void;
+  onOpenStore: () => void;
 }) {
+  const { locale, language } = useLanguage();
   const t = useTranslation();
+  const catalog = allFiles.length > 0 ? allFiles : MOCK_FILES;
+  const recent = catalog.slice(0, 3);
+  const recommendations = [...catalog].reverse().slice(0, 2);
+  const popular = catalog.slice(0, 3);
+  const updates = catalog.slice(0, 3);
+  const seedingCount = allFiles.filter((file) => file.role === "seeding").length;
+  const genres: Record<string, { ru: string; en: string }> = {
+    peak: { ru: "Кооперативное приключение", en: "Co-op adventure" },
+    "cult of the lamb": { ru: "Рогалик · строительство", en: "Roguelike · building" },
+    "hollow knight": { ru: "Приключение · метроидвания", en: "Adventure · metroidvania" },
+    "star birds": { ru: "Космическая стратегия", en: "Space strategy" },
+  };
+  const genreFor = (file: FileInfo) => genres[file.name.toLowerCase()]?.[language] ?? t("Игра из каталога Growl", "From the Growl catalogue");
+
   return (
-    <>
+    <section className="library-view" aria-labelledby="library-title">
       <div className="page-heading">
         <div>
-          <h1>{t("Библиотека", "Library")}</h1>
-          <p>{t("Ваши файлы, обновления и активные раздачи", "Your files, updates, and active transfers")}</p>
+          <h1 id="library-title">{t("Библиотека", "Library")}</h1>
+          <p>{t("Играйте, открывайте новое и следите за активностью сети", "Play, discover something new, and follow network activity")}</p>
         </div>
-        <span className="quiet-stat">{t(`${files.length} файлов`, `${files.length} files`)}</span>
+        <span className="quiet-stat">{formatGameCount(allFiles.length, locale)}</span>
       </div>
-      <DownloadForm value={downloadHash} onChange={onDownloadHash} onDownload={onDownload} />
-      <div className="filter-tabs" aria-label={t("Фильтр файлов", "File filter")}>
-        {([
-          ["all", t("Все", "All")],
-          ["seeding", t("На раздаче", "Seeding")],
-          ["downloading", t("Скачивания", "Downloads")],
-        ] as [FileFilter, string][]).map(([id, label]) => (
-          <button type="button" key={id} className={filter === id ? "active" : ""} onClick={() => onFilter(id)}>
-            {label}
-          </button>
-        ))}
-      </div>
-      <section className="file-list" aria-label={t("Файлы", "Files")}>
-        {files.length === 0 ? (
-          <EmptyState title={t("Здесь пока пусто", "Nothing here yet")} copy={t("Опубликуйте файл или измените параметры поиска.", "Publish a file or change your search settings.")} />
-        ) : (
-          files.map((file) => <FileRow key={file.rootHash} file={file} onDownload={onDownload} onCopy={onCopy} />)
-        )}
+
+      <section className="library-section" aria-labelledby="recent-games-title">
+        <div className="library-section-heading">
+          <div>
+            <h2 id="recent-games-title">{allFiles.length > 0 ? t("Недавно запущенные", "Recently played") : t("Начните с этих игр", "Start with these games")}</h2>
+            <p>{allFiles.length > 0 ? t("Возвращайтесь к любимым мирам", "Jump back into your favourite worlds") : t("Проверенные игры для первой загрузки", "Verified games for your first download")}</p>
+          </div>
+          <Play size={18} aria-hidden="true" />
+        </div>
+        <div className="library-recent-grid">
+          {recent.map((file) => {
+            const artwork = HOME_ARTWORK[file.name.toLowerCase()];
+            const progress = progressOf(file);
+            return (
+              <article className="library-recent-card" key={file.rootHash}>
+                {artwork ? <img src={artwork} alt="" /> : <span className="library-art-fallback"><Gamepad2 size={32} /></span>}
+                <span className="library-recent-shade" aria-hidden="true" />
+                <span className="library-recent-badge">
+                  {file.role === "downloading" ? <Download size={12} /> : <ShieldCheck size={12} />}
+                  {file.role === "downloading" ? t(`${progress}% загружено`, `${progress}% downloaded`) : allFiles.length > 0 ? t("Готово к запуску", "Ready to play") : t("В каталоге", "In the catalogue")}
+                </span>
+                <div className="library-recent-copy">
+                  <small>{genreFor(file)}</small>
+                  <h3>{file.name}</h3>
+                  <span>{formatSize(file.size)} · Growl P2P</span>
+                </div>
+                {file.role === "downloading" && allFiles.length > 0 && (
+                  <button type="button" className="library-recent-resume" onClick={() => onDownload(file.rootHash)} aria-label={t(`Продолжить загрузку ${file.name}`, `Resume downloading ${file.name}`)}>
+                    <Play size={17} fill="currentColor" />
+                  </button>
+                )}
+              </article>
+            );
+          })}
+        </div>
       </section>
-    </>
+
+      <div className="library-discovery-grid">
+        <section className="library-section" aria-labelledby="recommendations-title">
+          <div className="library-section-heading">
+            <div><h2 id="recommendations-title">{t("Рекомендации", "Recommended for you")}</h2><p>{t("Подобрано из каталога сети", "Picked from the network catalogue")}</p></div>
+            <Heart size={18} aria-hidden="true" />
+          </div>
+          <div className="library-recommendation-list">
+            {recommendations.map((file) => {
+              const artwork = HOME_ARTWORK[file.name.toLowerCase()];
+              return (
+                <button type="button" className="library-recommendation-card" key={file.rootHash} onClick={onOpenStore}>
+                  {artwork ? <img src={artwork} alt="" /> : <span className="library-art-fallback"><Gamepad2 size={25} /></span>}
+                  <span className="library-recommendation-copy">
+                    <small>{t("Вам может понравиться", "You may also like")}</small>
+                    <strong>{file.name}</strong>
+                    <span>{genreFor(file)}</span>
+                  </span>
+                  <ChevronRight size={17} aria-hidden="true" />
+                </button>
+              );
+            })}
+          </div>
+        </section>
+
+        <section className="library-section" aria-labelledby="popular-title">
+          <div className="library-section-heading">
+            <div><h2 id="popular-title">{t("Популярные игры", "Popular games")}</h2><p>{t("Чаще всего открывают в Growl", "Most opened on Growl")}</p></div>
+            <Trophy size={18} aria-hidden="true" />
+          </div>
+          <div className="library-popular-list">
+            {popular.map((file, index) => {
+              const artwork = HOME_ARTWORK[file.name.toLowerCase()];
+              return (
+                <button type="button" className="library-popular-row" key={file.rootHash} onClick={onOpenStore}>
+                  <span className="library-popular-rank">{index + 1}</span>
+                  {artwork ? <img src={artwork} alt="" /> : <span className="library-art-fallback"><Gamepad2 size={20} /></span>}
+                  <span><strong>{file.name}</strong><small>{genreFor(file)}</small></span>
+                  <ChevronRight size={15} aria-hidden="true" />
+                </button>
+              );
+            })}
+          </div>
+        </section>
+      </div>
+
+      <div className="library-pulse-grid">
+        <section className="library-section" aria-labelledby="updates-title">
+          <div className="library-section-heading">
+            <div><h2 id="updates-title">{t("Последние обновления", "Latest updates")}</h2><p>{t("Состояние ваших игр и загрузок", "Your games and downloads at a glance")}</p></div>
+            <FileUp size={18} aria-hidden="true" />
+          </div>
+          <div className="library-update-list">
+            {updates.map((file) => {
+              const progress = progressOf(file);
+              const downloading = file.role === "downloading";
+              return (
+                <article className="library-update-row" key={file.rootHash}>
+                  <span className={downloading ? "library-update-icon downloading" : "library-update-icon"}>{downloading ? <Download size={16} /> : <Check size={16} />}</span>
+                  <div>
+                    <strong>{file.name}</strong>
+                    <span>{downloading ? t(`Обновление загружено на ${progress}%`, `Update ${progress}% downloaded`) : allFiles.length > 0 ? t("Все файлы проверены", "All files verified") : t("Доступна проверенная версия", "Verified version available")}</span>
+                    {downloading && <span className="library-update-track" aria-hidden="true"><i style={{ transform: `scaleX(${progress / 100})` }} /></span>}
+                  </div>
+                  <small>{downloading ? `${progress}%` : t("Готово", "Ready")}</small>
+                </article>
+              );
+            })}
+          </div>
+        </section>
+
+        <section className="library-section library-community" aria-labelledby="community-title">
+          <div className="library-section-heading">
+            <div><h2 id="community-title">{t("Активность сообщества", "Community activity")}</h2><p>{t("Сеть Growl прямо сейчас", "The Growl network right now")}</p></div>
+            <Users size={18} aria-hidden="true" />
+          </div>
+          <div className="library-community-stats">
+            <div><strong>{peers.length}</strong><span>{t("пиров в сети", "peers online")}</span></div>
+            <div><strong>{seedingCount}</strong><span>{t("ваших раздач", "your seeds")}</span></div>
+          </div>
+          <div className="library-peer-list">
+            {peers.length > 0 ? peers.slice(0, 3).map((peer) => (
+              <div className="library-peer-row" key={peer}>
+                <span className="library-peer-avatar"><Network size={15} /></span>
+                <span><strong>{shortPeer(peer, 10, 6)}</strong><small>{t("Узел доступен для обмена", "Peer available for exchange")}</small></span>
+                <i aria-label={t("В сети", "Online")} />
+              </div>
+            )) : <p className="library-peer-empty">{t("Активные узлы появятся после подключения к сети.", "Active peers will appear after you connect to the network.")}</p>}
+          </div>
+        </section>
+      </div>
+
+      <section className="library-section library-collection" aria-labelledby="collection-title">
+        <div className="library-section-heading">
+          <div><h2 id="collection-title">{t("Мои игры", "My games")}</h2><p>{t("Файлы, раздачи и прогресс загрузки", "Files, seeds, and download progress")}</p></div>
+          <BookOpen size={18} aria-hidden="true" />
+        </div>
+        <DownloadForm value={downloadHash} onChange={onDownloadHash} onDownload={onDownload} />
+        <div className="filter-tabs" aria-label={t("Фильтр игр", "Game filter")}>
+          {([
+            ["all", t("Все", "All")],
+            ["seeding", t("Установлено", "Installed")],
+            ["downloading", t("Загрузки", "Downloads")],
+          ] as [FileFilter, string][]).map(([id, label]) => (
+            <button type="button" key={id} className={filter === id ? "active" : ""} onClick={() => onFilter(id)}>
+              {label}
+            </button>
+          ))}
+        </div>
+        <section className="file-list" aria-label={t("Игры", "Games")}>
+          {files.length === 0 ? (
+            <EmptyState title={t("Здесь пока пусто", "Nothing here yet")} copy={t("Добавьте игру или измените параметры поиска. Рекомендации выше помогут начать.", "Add a game or change your search settings. The recommendations above will help you get started.")} />
+          ) : (
+            files.map((file) => <FileRow key={file.rootHash} file={file} onDownload={onDownload} onCopy={onCopy} />)
+          )}
+        </section>
+      </section>
+    </section>
   );
 }
 
@@ -698,8 +933,8 @@ function TransfersView({
     <>
       <div className="page-heading">
         <div>
-          <h1>{t("Передачи", "Transfers")}</h1>
-          <p>{t("Прогресс скачивания и проверка частей", "Download progress and chunk verification")}</p>
+          <h1>{t("Загрузки", "Downloads")}</h1>
+          <p>{t("Прогресс загрузки игр и проверка частей", "Game download progress and chunk verification")}</p>
         </div>
         <span className="quiet-stat">{t(`${active.length} активных`, `${active.length} active`)}</span>
       </div>
@@ -1112,19 +1347,20 @@ function GrowlApp({
 
   const changeSearch = (value: string) => {
     setSearch(value);
-    if (value) setActiveView("library");
+    if (value) setActiveView("store");
   };
 
   return (
-    <div className="app-shell">
-      <Sidebar activeView={activeView} onChange={setActiveView} profile={profile} />
+    <div className="app-shell" data-view={activeView}>
+      <div className="app-backdrop" aria-hidden="true" />
+      <Sidebar activeView={activeView} onChange={setActiveView} profile={profile} walletProfile={walletProfile} />
       <div className="workspace">
         {activeView !== "home" && (
           <header className="topbar">
             <label className="search-box">
               <Search size={18} aria-hidden="true" />
-              <span className="sr-only">{t("Поиск по библиотеке", "Search library")}</span>
-              <input value={search} onChange={(event) => changeSearch(event.target.value)} placeholder={t("Поиск файлов и root hash…", "Search files and root hash…")} />
+              <span className="sr-only">{t("Поиск игр", "Search games")}</span>
+              <input value={search} onChange={(event) => changeSearch(event.target.value)} placeholder={t("Поиск игр…", "Search games…")} />
               {search && <button type="button" onClick={() => setSearch("")} aria-label={t("Очистить поиск", "Clear search")}><X size={16} /></button>}
             </label>
             <div className="topbar-actions">
@@ -1134,7 +1370,7 @@ function GrowlApp({
                 <span>{shortPeer(walletProfile.wallets[0]?.address ?? profile?.peer ?? t("Кошелёк", "Wallet"), 6, 4)}</span>
               </button>
               <LanguageToggle />
-              <button type="button" className="primary-button" onClick={publish}><FileUp size={17} /><span>{t("Добавить файл", "Add file")}</span></button>
+              <button type="button" className="primary-button" onClick={publish}><FileUp size={17} /><span>{t("Добавить игру", "Add game")}</span></button>
             </div>
           </header>
         )}
@@ -1146,8 +1382,9 @@ function GrowlApp({
                 <button type="button" onClick={() => setNotice(null)} aria-label={t("Закрыть уведомление", "Close notification")}><X size={16} /></button>
               </div>
             )}
-            {activeView === "home" && <HomeView files={files} peers={peerList} profile={profile} onNavigate={setActiveView} onDownload={startDownload} onCopy={copyHash} />}
-            {activeView === "library" && <LibraryView files={filteredFiles} filter={filter} onFilter={setFilter} downloadHash={downloadHash} onDownloadHash={setDownloadHash} onDownload={startDownload} onCopy={copyHash} />}
+            {activeView === "home" && <HomeView files={files} peers={peerList} profile={profile} onNavigate={setActiveView} onDownload={startDownload} />}
+            {activeView === "store" && <StoreView files={files} query={search} onDownload={startDownload} onOpenLibrary={() => setActiveView("library")} />}
+            {activeView === "library" && <LibraryView files={filteredFiles} allFiles={files} peers={peerList} filter={filter} onFilter={setFilter} downloadHash={downloadHash} onDownloadHash={setDownloadHash} onDownload={startDownload} onCopy={copyHash} onOpenStore={() => setActiveView("store")} />}
             {activeView === "payments" && <Suspense fallback={<div className="empty-state"><Wallet size={26} /><h3>{t("Загружаем платёжный модуль…", "Loading payment module…")}</h3></div>}><PaymentsView authToken={authToken} walletProfile={walletProfile} files={files} demo={!isTauri} onNotice={setNotice} onDownload={(rootHash, purchaseId) => void startPurchasedDownload(rootHash, purchaseId)} /></Suspense>}
             {activeView === "transfers" && <TransfersView files={files} downloadHash={downloadHash} onDownloadHash={setDownloadHash} onDownload={startDownload} onCopy={copyHash} />}
             {activeView === "profile" && <ProfileView profile={profile} walletProfile={walletProfile} balances={balances} linking={linking} demo={!isTauri} onFaucet={mintFaucet} onLinkWallet={(network) => void linkWallet(network)} onOpenPayments={() => setActiveView("payments")} onLogout={onLogout} />}

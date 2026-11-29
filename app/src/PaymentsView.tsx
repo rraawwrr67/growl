@@ -293,7 +293,7 @@ export default function PaymentsView({
               ))}
             </div>
           ) : (
-            <div className="payment-empty"><FileBox size={25} /><strong>{t("Нет продуктов для оплаты", "No products to purchase")}</strong><span>{t("Опубликуйте файл — он появится в каталоге.", "Publish a file and it will appear in the catalog.")}</span></div>
+            <div className="payment-empty"><FileBox size={25} /><strong>{t("Нет продуктов для оплаты", "No products to purchase")}</strong><span>{t("Добавьте игру — она появится в каталоге.", "Add a game and it will appear in the catalog.")}</span></div>
           )}
           {walletAvailable && (
             <label className="payment-wallet-select">
