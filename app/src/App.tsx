@@ -17,6 +17,7 @@ import {
   Hexagon,
   House,
   Link2,
+  LoaderCircle,
   Medal,
   Network,
   PackageOpen,
@@ -25,6 +26,7 @@ import {
   Search,
   Share2,
   ShieldCheck,
+  Square,
   Trophy,
   Users,
   Wallet,
@@ -36,17 +38,10 @@ import WalletBalances from "./ChainBalancePanel";
 import type { AuthOutcome, Web3Profile, WalletNetwork } from "./walletAuth";
 import { useLanguage, useTranslation } from "./language";
 import LanguageToggle from "./LanguageToggle";
+import PublishGameDialog from "./PublishGameDialog";
+import type { FileInfo, PublishGameInput } from "./gamePublishing";
 
 const PaymentsView = lazy(() => import("./PaymentsView"));
-
-interface FileInfo {
-  rootHash: string;
-  name: string;
-  size: number;
-  role: string;
-  chunksHave: number;
-  chunksTotal: number;
-}
 
 interface ProgressEvent {
   rootHash: string;
@@ -60,6 +55,8 @@ interface CompletionEvent {
   bytesFetched: number;
   web3Confirmations: number;
   web3ConfirmationFailures: number;
+  installed?: boolean;
+  installError?: string | null;
 }
 
 interface SeederProfile {
@@ -101,7 +98,9 @@ type FileFilter = "all" | "seeding" | "downloading";
 
 interface Backend {
   listFiles(): Promise<FileInfo[]>;
-  publishWithDialog(): Promise<FileInfo | null>;
+  publishGame(input: PublishGameInput): Promise<FileInfo>;
+  launchGame(rootHash: string, token: string): Promise<{ pid: number }>;
+  stopGame(rootHash: string, token: string): Promise<void>;
   download(rootHash: string): Promise<void>;
   downloadPurchased(rootHash: string, token: string, purchaseId: string): Promise<void>;
   getPeers(): Promise<string[]>;
@@ -120,14 +119,11 @@ const isTauri =
 async function tauriBackend(): Promise<Backend> {
   const { invoke } = await import("@tauri-apps/api/core");
   const { listen } = await import("@tauri-apps/api/event");
-  const { open } = await import("@tauri-apps/plugin-dialog");
   return {
     listFiles: () => invoke<FileInfo[]>("list_files"),
-    publishWithDialog: async () => {
-      const path = await open({ multiple: false, directory: false });
-      if (!path || typeof path !== "string") return null;
-      return invoke<FileInfo>("publish_file", { path });
-    },
+    publishGame: (input) => invoke<FileInfo>("publish_game", { input }),
+    launchGame: (rootHash, token) => invoke<{ pid: number }>("launch_game", { rootHash, token }),
+    stopGame: (rootHash, token) => invoke<void>("stop_game", { rootHash, token }),
     download: (rootHash) => invoke<void>("download_file", { rootHash }),
     downloadPurchased: (rootHash, token, purchaseId) => invoke<void>("download_purchased_file", {
       rootHash, token, purchaseId,
@@ -262,7 +258,13 @@ let mockBalance = 950;
 function mockBackend(): Backend {
   return {
     listFiles: async () => MOCK_FILES.map((file) => ({ ...file })),
-    publishWithDialog: async () => null,
+    publishGame: async () => {
+      throw new Error("Game publication requires the desktop app");
+    },
+    launchGame: async () => {
+      throw new Error("Games can only be launched in the desktop app");
+    },
+    stopGame: async () => {},
     download: async (rootHash) => {
       const file = MOCK_FILES.find((item) => item.rootHash === rootHash);
       if (file) {
@@ -313,6 +315,15 @@ function formatSize(bytes: number): string {
     unit++;
   }
   return `${value.toFixed(unit === 0 ? 0 : 1)} ${units[unit]}`;
+}
+
+function formatUsd(micros: number, locale: string): string {
+  return new Intl.NumberFormat(locale, {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 6,
+  }).format(micros / 1_000_000);
 }
 
 function formatGameCount(count: number, locale: string): string {
@@ -426,10 +437,14 @@ function FileRow({
   file,
   onDownload,
   onCopy,
+  onPlay,
+  launching,
 }: {
   file: FileInfo;
   onDownload: (rootHash: string) => void;
   onCopy: (rootHash: string) => void;
+  onPlay?: (rootHash: string) => void;
+  launching?: boolean;
 }) {
   const { locale } = useLanguage();
   const t = useTranslation();
@@ -463,9 +478,24 @@ function FileRow({
           <Play size={18} />
         </button>
       ) : (
-        <button type="button" className="icon-action" onClick={() => onCopy(file.rootHash)} aria-label={t(`Копировать root hash ${file.name}`, `Copy root hash for ${file.name}`)} title={t("Копировать root hash", "Copy root hash")}>
-          <Copy size={17} />
-        </button>
+        <div className="file-actions">
+          {file.entryPath && file.installed && (
+            <button
+              type="button"
+              className={file.running ? "game-play-action running" : "game-play-action"}
+              onClick={() => onPlay?.(file.rootHash)}
+              disabled={launching}
+              aria-label={file.running ? t(`Остановить ${file.name}`, `Stop ${file.name}`) : t(`Играть в ${file.name}`, `Play ${file.name}`)}
+              title={file.running ? t("Остановить", "Stop") : t("Играть", "Play")}
+            >
+              {launching ? <LoaderCircle className="spin" size={16} /> : file.running ? <Square size={15} fill="currentColor" /> : <Play size={16} fill="currentColor" />}
+              <span>{file.running ? t("Остановить", "Stop") : t("Играть", "Play")}</span>
+            </button>
+          )}
+          <button type="button" className="icon-action" onClick={() => onCopy(file.rootHash)} aria-label={t(`Копировать root hash ${file.name}`, `Copy root hash for ${file.name}`)} title={t("Копировать root hash", "Copy root hash")}>
+            <Copy size={17} />
+          </button>
+        </div>
       )}
     </article>
   );
@@ -605,7 +635,7 @@ function HomeView({
         <aside className="home-discover" aria-label={t("Из вашей библиотеки", "From your library")}>
           <div className="home-discovery-list">
             {recent.map((file) => {
-              const artwork = HOME_ARTWORK[file.name.toLowerCase()];
+              const artwork = file.cover ?? HOME_ARTWORK[file.name.toLowerCase()];
               const progress = progressOf(file);
               return (
                 <button
@@ -644,11 +674,13 @@ function StoreView({
   query,
   onDownload,
   onOpenLibrary,
+  onPurchase,
 }: {
   files: FileInfo[];
   query: string;
   onDownload: (rootHash: string) => void;
   onOpenLibrary: () => void;
+  onPurchase: (rootHash: string) => void;
 }) {
   const { locale } = useLanguage();
   const t = useTranslation();
@@ -672,9 +704,10 @@ function StoreView({
       ) : (
         <div className="store-grid">
           {games.map((file) => {
-            const artwork = HOME_ARTWORK[file.name.toLowerCase()];
+            const artwork = file.cover ?? HOME_ARTWORK[file.name.toLowerCase()];
             const downloading = file.role === "downloading";
             const progress = progressOf(file);
+            const price = file.priceUsdMicros ?? null;
             return (
               <article className="store-game" key={file.rootHash}>
                 <div className="store-game-art">
@@ -686,15 +719,19 @@ function StoreView({
                 <div className="store-game-copy">
                   <div>
                     <h2>{file.name}</h2>
-                    <p>{formatSize(file.size)} · Growl P2P</p>
+                    <p>{formatSize(file.size)} · {price ? formatUsd(price, locale) : "Growl P2P"}</p>
                   </div>
                   <button
                     type="button"
-                    className={downloading ? "primary-button" : "secondary-button"}
-                    onClick={() => downloading ? onDownload(file.rootHash) : onOpenLibrary()}
+                    className={downloading || price ? "primary-button" : "secondary-button"}
+                    onClick={() => downloading
+                      ? onDownload(file.rootHash)
+                      : price
+                        ? onPurchase(file.rootHash)
+                        : onOpenLibrary()}
                   >
-                    {downloading ? <Play size={16} /> : <BookOpen size={16} />}
-                    {downloading ? t("Продолжить", "Resume") : t("В библиотеке", "In library")}
+                    {downloading ? <Play size={16} /> : price ? <CreditCard size={16} /> : <BookOpen size={16} />}
+                    {downloading ? t("Продолжить", "Resume") : price ? t("Купить", "Buy") : t("В библиотеке", "In library")}
                   </button>
                 </div>
               </article>
@@ -717,6 +754,8 @@ function LibraryView({
   onDownload,
   onCopy,
   onOpenStore,
+  onPlay,
+  launching,
 }: {
   files: FileInfo[];
   allFiles: FileInfo[];
@@ -728,6 +767,8 @@ function LibraryView({
   onDownload: (rootHash: string) => void;
   onCopy: (rootHash: string) => void;
   onOpenStore: () => void;
+  onPlay: (rootHash: string) => void;
+  launching: string | null;
 }) {
   const { locale, language } = useLanguage();
   const t = useTranslation();
@@ -765,7 +806,7 @@ function LibraryView({
         </div>
         <div className="library-recent-grid">
           {recent.map((file) => {
-            const artwork = HOME_ARTWORK[file.name.toLowerCase()];
+            const artwork = file.cover ?? HOME_ARTWORK[file.name.toLowerCase()];
             const progress = progressOf(file);
             return (
               <article className="library-recent-card" key={file.rootHash}>
@@ -773,7 +814,7 @@ function LibraryView({
                 <span className="library-recent-shade" aria-hidden="true" />
                 <span className="library-recent-badge">
                   {file.role === "downloading" ? <Download size={12} /> : <ShieldCheck size={12} />}
-                  {file.role === "downloading" ? t(`${progress}% загружено`, `${progress}% downloaded`) : allFiles.length > 0 ? t("Готово к запуску", "Ready to play") : t("В каталоге", "In the catalogue")}
+                  {file.role === "downloading" ? t(`${progress}% загружено`, `${progress}% downloaded`) : file.running ? t("Запущено", "Running") : file.entryPath && file.installed ? t("Готово к запуску", "Ready to play") : allFiles.length > 0 ? t("На раздаче", "Seeding") : t("В каталоге", "In the catalogue")}
                 </span>
                 <div className="library-recent-copy">
                   <small>{genreFor(file)}</small>
@@ -783,6 +824,17 @@ function LibraryView({
                 {file.role === "downloading" && allFiles.length > 0 && (
                   <button type="button" className="library-recent-resume" onClick={() => onDownload(file.rootHash)} aria-label={t(`Продолжить загрузку ${file.name}`, `Resume downloading ${file.name}`)}>
                     <Play size={17} fill="currentColor" />
+                  </button>
+                )}
+                {file.role !== "downloading" && file.entryPath && file.installed && (
+                  <button
+                    type="button"
+                    className={file.running ? "library-recent-resume running" : "library-recent-resume"}
+                    onClick={() => onPlay?.(file.rootHash)}
+                    disabled={launching === file.rootHash}
+                    aria-label={file.running ? t(`Остановить ${file.name}`, `Stop ${file.name}`) : t(`Играть в ${file.name}`, `Play ${file.name}`)}
+                  >
+                    {file.running ? <Square size={15} fill="currentColor" /> : <Play size={17} fill="currentColor" />}
                   </button>
                 )}
               </article>
@@ -799,7 +851,7 @@ function LibraryView({
           </div>
           <div className="library-recommendation-list">
             {recommendations.map((file) => {
-              const artwork = HOME_ARTWORK[file.name.toLowerCase()];
+              const artwork = file.cover ?? HOME_ARTWORK[file.name.toLowerCase()];
               return (
                 <button type="button" className="library-recommendation-card" key={file.rootHash} onClick={onOpenStore}>
                   {artwork ? <img src={artwork} alt="" /> : <span className="library-art-fallback"><Gamepad2 size={25} /></span>}
@@ -822,7 +874,7 @@ function LibraryView({
           </div>
           <div className="library-popular-list">
             {popular.map((file, index) => {
-              const artwork = HOME_ARTWORK[file.name.toLowerCase()];
+              const artwork = file.cover ?? HOME_ARTWORK[file.name.toLowerCase()];
               return (
                 <button type="button" className="library-popular-row" key={file.rootHash} onClick={onOpenStore}>
                   <span className="library-popular-rank">{index + 1}</span>
@@ -903,7 +955,7 @@ function LibraryView({
           {files.length === 0 ? (
             <EmptyState title={t("Здесь пока пусто", "Nothing here yet")} copy={t("Добавьте игру или измените параметры поиска. Рекомендации выше помогут начать.", "Add a game or change your search settings. The recommendations above will help you get started.")} />
           ) : (
-            files.map((file) => <FileRow key={file.rootHash} file={file} onDownload={onDownload} onCopy={onCopy} />)
+            files.map((file) => <FileRow key={file.rootHash} file={file} onDownload={onDownload} onCopy={onCopy} onPlay={onPlay} launching={launching === file.rootHash} />)
           )}
         </section>
       </section>
@@ -1181,10 +1233,13 @@ function GrowlApp({
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
   const [downloadHash, setDownloadHash] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
+  const [publishOpen, setPublishOpen] = useState(false);
+  const [paymentProductHash, setPaymentProductHash] = useState<string | null>(null);
   const [activeView, setActiveView] = useState<View>("home");
   const [filter, setFilter] = useState<FileFilter>("all");
   const [search, setSearch] = useState("");
   const [linking, setLinking] = useState<WalletNetwork | null>(null);
+  const [launching, setLaunching] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     const backend = backendRef.current;
@@ -1220,7 +1275,12 @@ function GrowlApp({
         const settlement = event.web3Confirmations + event.web3ConfirmationFailures > 0
           ? t(` · подтверждений ${event.web3Confirmations}, ошибок ${event.web3ConfirmationFailures}`, ` · ${event.web3Confirmations} confirmations, ${event.web3ConfirmationFailures} failures`)
           : "";
-        setNotice(t(`Скачано: ${event.path.split("/").pop()} · по сети ${formatSize(event.bytesFetched)}${settlement}`, `Downloaded: ${event.path.split("/").pop()} · ${formatSize(event.bytesFetched)} over the network${settlement}`));
+        const installation = event.installError
+          ? t(` · ошибка установки: ${event.installError}`, ` · installation error: ${event.installError}`)
+          : event.installed
+            ? t(" · игра установлена", " · game installed")
+            : "";
+        setNotice(t(`Скачано: ${event.path.split("/").pop()} · по сети ${formatSize(event.bytesFetched)}${settlement}${installation}`, `Downloaded: ${event.path.split("/").pop()} · ${formatSize(event.bytesFetched)} over the network${settlement}${installation}`));
         void refresh();
       });
       backend.onPeerChange(() => void refresh());
@@ -1242,20 +1302,34 @@ function GrowlApp({
     });
   }, [files, filter, search]);
 
-  const publish = async () => {
+  const publish = async (input: PublishGameInput) => {
     const backend = backendRef.current;
-    if (!backend) return;
+    if (!backend) throw new Error(t("Приложение ещё загружается.", "The app is still loading."));
+    const info = await backend.publishGame(input);
+    setNotice(t(`Опубликовано: ${info.name}`, `Published: ${info.name}`));
+    setActiveView("store");
+    await refresh();
+  };
+
+  const toggleGame = async (rootHash: string) => {
+    const backend = backendRef.current;
+    if (!backend || !authToken || launching) return;
+    const file = files.find((item) => item.rootHash === rootHash);
+    if (!file) return;
+    setLaunching(rootHash);
     try {
-      const info = await backend.publishWithDialog();
-      if (info) {
-        setNotice(t(`Опубликовано: ${info.name}`, `Published: ${info.name}`));
-        setActiveView("library");
-        await refresh();
-      } else if (!isTauri) {
-        setNotice(t("Выбор локального файла доступен в десктоп-приложении. Сейчас показаны демо-данные.", "Local file selection is available in the desktop app. Demo data is currently shown."));
+      if (file.running) {
+        await backend.stopGame(rootHash, authToken);
+        setNotice(t(`Остановлено: ${file.name}`, `Stopped: ${file.name}`));
+      } else {
+        await backend.launchGame(rootHash, authToken);
+        setNotice(t(`Запущено: ${file.name}`, `Launched: ${file.name}`));
       }
+      await refresh();
     } catch (error) {
-      setNotice(t(`Ошибка публикации: ${String(error)}`, `Publishing error: ${String(error)}`));
+      setNotice(t(`Не удалось изменить состояние игры: ${String(error)}`, `Could not change game state: ${String(error)}`));
+    } finally {
+      setLaunching(null);
     }
   };
 
@@ -1370,7 +1444,13 @@ function GrowlApp({
                 <span>{shortPeer(walletProfile.wallets[0]?.address ?? profile?.peer ?? t("Кошелёк", "Wallet"), 6, 4)}</span>
               </button>
               <LanguageToggle />
-              <button type="button" className="primary-button" onClick={publish}><FileUp size={17} /><span>{t("Добавить игру", "Add game")}</span></button>
+              <button type="button" className="primary-button" onClick={() => {
+                if (!isTauri) {
+                  setNotice(t("Публикация игры доступна в десктоп-приложении.", "Game publication is available in the desktop app."));
+                  return;
+                }
+                setPublishOpen(true);
+              }}><FileUp size={17} /><span>{t("Добавить игру", "Add game")}</span></button>
             </div>
           </header>
         )}
@@ -1383,9 +1463,12 @@ function GrowlApp({
               </div>
             )}
             {activeView === "home" && <HomeView files={files} peers={peerList} profile={profile} onNavigate={setActiveView} onDownload={startDownload} />}
-            {activeView === "store" && <StoreView files={files} query={search} onDownload={startDownload} onOpenLibrary={() => setActiveView("library")} />}
-            {activeView === "library" && <LibraryView files={filteredFiles} allFiles={files} peers={peerList} filter={filter} onFilter={setFilter} downloadHash={downloadHash} onDownloadHash={setDownloadHash} onDownload={startDownload} onCopy={copyHash} onOpenStore={() => setActiveView("store")} />}
-            {activeView === "payments" && <Suspense fallback={<div className="empty-state"><Wallet size={26} /><h3>{t("Загружаем платёжный модуль…", "Loading payment module…")}</h3></div>}><PaymentsView authToken={authToken} walletProfile={walletProfile} files={files} demo={!isTauri} onNotice={setNotice} onDownload={(rootHash, purchaseId) => void startPurchasedDownload(rootHash, purchaseId)} /></Suspense>}
+            {activeView === "store" && <StoreView files={files} query={search} onDownload={startDownload} onOpenLibrary={() => setActiveView("library")} onPurchase={(rootHash) => {
+              setPaymentProductHash(rootHash);
+              setActiveView("payments");
+            }} />}
+            {activeView === "library" && <LibraryView files={filteredFiles} allFiles={files} peers={peerList} filter={filter} onFilter={setFilter} downloadHash={downloadHash} onDownloadHash={setDownloadHash} onDownload={startDownload} onCopy={copyHash} onOpenStore={() => setActiveView("store")} onPlay={(rootHash) => void toggleGame(rootHash)} launching={launching} />}
+            {activeView === "payments" && <Suspense fallback={<div className="empty-state"><Wallet size={26} /><h3>{t("Загружаем платёжный модуль…", "Loading payment module…")}</h3></div>}><PaymentsView authToken={authToken} walletProfile={walletProfile} files={files} requestedProductHash={paymentProductHash} demo={!isTauri} onNotice={setNotice} onDownload={(rootHash, purchaseId) => void startPurchasedDownload(rootHash, purchaseId)} /></Suspense>}
             {activeView === "transfers" && <TransfersView files={files} downloadHash={downloadHash} onDownloadHash={setDownloadHash} onDownload={startDownload} onCopy={copyHash} />}
             {activeView === "profile" && <ProfileView profile={profile} walletProfile={walletProfile} balances={balances} linking={linking} demo={!isTauri} onFaucet={mintFaucet} onLinkWallet={(network) => void linkWallet(network)} onOpenPayments={() => setActiveView("payments")} onLogout={onLogout} />}
             {activeView === "rating" && <RatingView leaderboard={leaderboard} profile={profile} />}
@@ -1394,6 +1477,7 @@ function GrowlApp({
         </div>
       </div>
       <Navigation activeView={activeView} onChange={setActiveView} mobile />
+      {publishOpen && <PublishGameDialog onClose={() => setPublishOpen(false)} onPublish={publish} />}
     </div>
   );
 }
@@ -1409,8 +1493,8 @@ export default function App() {
   const [restoring, setRestoring] = useState(isTauri);
 
   useEffect(() => {
-    // Session secrets live only in the OS credential store. Remove the token
-    // persisted by older versions instead of restoring it from WebView storage.
+    // Remove tokens persisted by older versions. The active session now lives
+    // only in this process's Rust and WebView memory.
     localStorage.removeItem(LEGACY_AUTH_TOKEN_KEY);
     if (!isTauri) return;
     let active = true;
@@ -1418,8 +1502,6 @@ export default function App() {
       .then(({ restoreAuth }) => restoreAuth())
       .then((outcome) => {
         if (active && outcome) {
-          // Persistent secrets stay in the OS keychain; the token exists in
-          // WebView memory only for the current application process.
           setToken(outcome.token);
           setWalletProfile(outcome.profile);
         }
@@ -1430,6 +1512,25 @@ export default function App() {
       });
     return () => {
       active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isTauri) return;
+    let active = true;
+    let unsubscribe = () => {};
+    void import("./walletAuth")
+      .then(({ subscribeTonDisconnect }) => {
+        if (!active) return;
+        unsubscribe = subscribeTonDisconnect(() => {
+          setWalletProfile(null);
+          setToken(null);
+        });
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+      unsubscribe();
     };
   }, []);
 

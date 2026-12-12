@@ -11,7 +11,7 @@ use tracing::{debug, info, warn};
 
 use growl_core::{chunker::verify_chunk, hash_from_hex, merkle::build_proof, Manifest};
 use growl_econ::{prioritize_candidates, Receipt, ReputationPolicy, TransferAttestation};
-use growl_payments::{PaymentNetwork, PaymentStatus, PaymentStore};
+use growl_payments::{DownloadCompletion, PaymentNetwork, PaymentStatus, PaymentStore};
 use growl_store::reputation::TransferFailure;
 use growl_store::FileRole;
 
@@ -53,6 +53,8 @@ pub struct DownloadSummary {
     pub web3_confirmations: u64,
     /// Transfers whose monetary attestation failed; file data remains valid.
     pub web3_confirmation_failures: u64,
+    /// Commitment of the single off-chain aggregate report, if one was prepared.
+    pub web3_report_root: Option<String>,
 }
 
 /// Download the file identified by `root_hash` from the swarm.
@@ -106,6 +108,27 @@ pub async fn download_file_with_web3(
         manifest.size,
         manifest.chunk_count()
     );
+
+    let existing = store.lock().unwrap().get_file(root_hash).ok();
+    if let Some(entry) = existing.filter(|entry| entry.role == FileRole::Seeding) {
+        anyhow::ensure!(
+            local_file_is_verified(&entry.local_path, &manifest),
+            "existing local copy failed integrity verification"
+        );
+        on_progress(DownloadProgress {
+            chunks_have: manifest.chunk_count(),
+            chunks_total: manifest.chunk_count(),
+        });
+        info!("using the verified local copy; no network transfer is needed");
+        return Ok(DownloadSummary {
+            path: entry.local_path,
+            bytes_reused: manifest.size,
+            bytes_fetched: 0,
+            web3_confirmations: 0,
+            web3_confirmation_failures: 0,
+            web3_report_root: None,
+        });
+    }
 
     // 2. Prepare the .part file and register state (resume-safe).
     let part_path = part_path_for(output);
@@ -232,6 +255,28 @@ pub async fn download_file_with_web3(
         let store = store.lock().unwrap();
         store.mark_complete(root_hash, output)?;
     }
+    let web3_report_root = if let Some(context) = &web3 {
+        let prepared = {
+            let payments = context.payments.lock().map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            payments.prepare_settlement_report(
+                &context.profile_id,
+                &context.purchase_id,
+                &manifest,
+                DownloadCompletion::Completed,
+                false,
+                growl_payments::now_ms()?,
+            )
+        };
+        match prepared {
+            Ok(report) => Some(report.report_root),
+            Err(error) => {
+                warn!("download is complete, but aggregate report is not ready: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     info!(
         "download complete: {} (reused {} bytes, fetched {} bytes)",
         output.display(),
@@ -244,6 +289,7 @@ pub async fn download_file_with_web3(
         bytes_fetched,
         web3_confirmations,
         web3_confirmation_failures,
+        web3_report_root,
     })
 }
 
@@ -305,6 +351,14 @@ fn reuse_local_chunks(
         info!("reused {reused} bytes from local files");
     }
     Ok(reused)
+}
+
+fn local_file_is_verified(path: &Path, manifest: &Manifest) -> bool {
+    (0..manifest.chunk_count()).all(|index| {
+        let Some(data) = read_local_chunk(path, manifest, index) else { return false };
+        let Ok(expected) = hash_from_hex(&manifest.chunk_hashes[index as usize]) else { return false };
+        verify_chunk(index, &data, &expected).is_ok()
+    })
 }
 
 fn read_local_chunk(path: &Path, manifest: &Manifest, index: u64) -> Option<Vec<u8>> {
@@ -569,6 +623,7 @@ mod tests {
     use growl_core::{merkle_root, sha256};
     use growl_econ::{ReceiptDraft};
     use growl_payments::{PaymentConfig, PaymentProduct, Verification};
+    use growl_store::Store;
     use libp2p::identity::Keypair;
 
     use super::*;
@@ -602,6 +657,9 @@ mod tests {
             algo: "fixed".into(),
             product: None,
             content_version: None,
+            price_usd_micros: None,
+            cover: None,
+            entry_path: None,
             chunk_lengths: vec![],
         };
         let config = PaymentConfig {
@@ -694,14 +752,161 @@ mod tests {
         .unwrap();
         countersign_and_record(&context, &manifest, attestation, &expected_receipt, &buyer).unwrap();
 
-        let batch = context
+        let report = context
             .payments
             .lock()
             .unwrap()
-            .prepare_settlement_batch(PaymentNetwork::Evm, 100)
-            .unwrap()
+            .prepare_settlement_report(
+                &context.profile_id,
+                &context.purchase_id,
+                &manifest,
+                DownloadCompletion::ExpiredPartial,
+                false,
+                growl_payments::now_ms().unwrap() + growl_payments::DOWNLOAD_SETTLEMENT_WINDOW_MS,
+            )
             .unwrap();
-        assert_eq!(batch.confirmation_count, 1);
-        assert_eq!(batch.items[0].chunk_hashes, vec![manifest.chunk_hashes[0].clone()]);
+        assert_eq!(report.receipts.len(), 1);
+        assert_eq!(report.receipts[0].chunk_hash, manifest.chunk_hashes[0]);
+    }
+
+    #[tokio::test]
+    async fn three_p2p_seeders_create_899_offchain_receipts_and_one_report() {
+        let directory = std::env::temp_dir().join(format!(
+            "growl-three-seeders-{}-{}", std::process::id(), growl_econ::now_ms(),
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("game.bin");
+        let payload = (0..899 * 4).map(|index| (index % 251) as u8).collect::<Vec<_>>();
+        std::fs::write(&source, &payload).unwrap();
+        let mut manifest = Manifest::from_file_with_chunk_size(&source, 4).unwrap();
+        manifest.product = Some("game".into());
+        manifest.content_version = Some(1);
+        let report_path = std::env::var("GROWL_TESTNET_REPORT").ok();
+        let network = if report_path.is_some() { PaymentNetwork::Ton } else { PaymentNetwork::Evm };
+        let buyer_address = std::env::var("GROWL_TESTNET_BUYER")
+            .unwrap_or_else(|_| format!("0:{}", "11".repeat(32)));
+        let seeder_accounts = ["77", "88", "99"].map(|value| {
+            std::env::var(match value { "77" => "GROWL_TESTNET_SEEDER_A", "88" => "GROWL_TESTNET_SEEDER_B",
+                _ => "GROWL_TESTNET_SEEDER_C" }).unwrap_or_else(|_| format!("0:{}", value.repeat(32)))
+        });
+        let mut nodes: Vec<Node> = Vec::new();
+        let mut ports = Vec::new();
+        for _ in 0..3 {
+            ports.push(std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port());
+        }
+        for index in 0..3 {
+            let store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+            store.lock().unwrap().upsert_file(&manifest, FileRole::Seeding, &source).unwrap();
+            let bootstrap = if index == 0 { vec![] } else { vec![format!(
+                "/ip4/127.0.0.1/tcp/{}/p2p/{}", ports[0], nodes[0].peer_id,
+            )] };
+            let node = Node::start(store, crate::NodeConfig {
+                port: ports[index], bootstrap, mdns: false, ..crate::NodeConfig::default()
+            }).await.unwrap();
+            node.set_seeder_accounts(crate::SeederAccounts {
+                evm: (network == PaymentNetwork::Evm)
+                    .then(|| format!("0x{}", hex::encode([0x88 + index as u8; 20]))),
+                ton: (network == PaymentNetwork::Ton).then(|| seeder_accounts[index].clone()),
+            });
+            node.start_providing(&manifest.root_hash).await;
+            nodes.push(node);
+        }
+        let buyer_store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let buyer_node = Node::start(buyer_store.clone(), crate::NodeConfig {
+            bootstrap: vec![format!("/ip4/127.0.0.1/tcp/{}/p2p/{}", ports[0], nodes[0].peer_id)],
+            mdns: false, ..crate::NodeConfig::default()
+        }).await.unwrap();
+        buyer_node.wait_for_peer(Duration::from_secs(10)).await;
+
+        let payments = Arc::new(Mutex::new(PaymentStore::open_in_memory().unwrap()));
+        let profile = Profile {
+            id: "profile-p2p".into(), created_at_ms: 1, settings: serde_json::json!({}),
+            wallets: vec![WalletIdentity {
+                network: match network { PaymentNetwork::Evm => WalletNetwork::Evm, PaymentNetwork::Ton => WalletNetwork::Ton },
+                address: if network == PaymentNetwork::Ton { buyer_address.clone() } else { format!("0x{}", "11".repeat(20)) },
+                chain_id: if network == PaymentNetwork::Ton { -3 } else { 8453 },
+                created_at_ms: 1, last_verified_ms: 1,
+            }],
+        };
+        let config = PaymentConfig {
+            evm_payment_contract: Some(format!("0x{}", "33".repeat(20))),
+            evm_seller_address: Some(format!("0x{}", "55".repeat(20))),
+            ton_payment_contract: Some(format!("0:{}", "33".repeat(32))),
+            ton_seller_address: Some(buyer_address.clone()),
+            ton_chain_id: -3,
+            ton_asset: growl_payments::TonAsset::NativeTon,
+            ..PaymentConfig::default()
+        };
+        let product = PaymentProduct {
+            root_hash: manifest.root_hash.clone(), title: "Product".into(),
+            price_usd_micros: if network == PaymentNetwork::Ton { 10_000_000 } else { 100_000_000 },
+        };
+        let purchase = payments.lock().unwrap().create_purchase(
+            &profile, &product, network, &profile.wallets[0].address, &config,
+        ).unwrap();
+        {
+            let store = payments.lock().unwrap();
+            store.bind_purchase_peer(&purchase.id, &profile.id, &buyer_node.peer_id.to_string()).unwrap();
+            let transaction = if network == PaymentNetwork::Ton {
+                "te6ccgEBAQEAAgAAAA==".to_owned()
+            } else {
+                format!("0x{}", "77".repeat(32))
+            };
+            store.record_submission(&purchase.id, &profile.id, &transaction).unwrap();
+            store.apply_verification(&purchase.id, &profile.id, Verification::Confirmed {
+                tx_hash: transaction, block_number: Some(100), confirmations: 5,
+            }).unwrap();
+        }
+        let context = Web3Download {
+            payments: payments.clone(), profile_id: profile.id.clone(),
+            purchase_id: purchase.id.clone(), network,
+        };
+        let output = directory.join("downloaded.bin");
+        let summary = tokio::time::timeout(Duration::from_secs(120), download_file_with_web3(
+            &buyer_node, &buyer_store, &manifest.root_hash, &output, Some(context), |_| {},
+        )).await.unwrap().unwrap();
+        assert_eq!(summary.web3_confirmations, 899);
+        assert_eq!(summary.web3_confirmation_failures, 0);
+        let evidence = payments.lock().unwrap()
+            .export_settlement_evidence(&profile.id, &purchase.id).unwrap();
+        assert_eq!(evidence.report.receipts.len(), 899);
+        assert_eq!(evidence.report.seeders.len(), 3);
+        growl_payments::verify_settlement_evidence(&manifest, &evidence).unwrap();
+        if let Some(path) = report_path {
+            std::fs::write(path, serde_json::to_vec_pretty(&evidence).unwrap()).unwrap();
+        }
+
+        buyer_node.shutdown().await;
+        for node in nodes { node.shutdown().await; }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn local_copy_must_match_every_manifest_chunk() {
+        let leaves = vec![sha256(b"abcd"), sha256(b"efgh")];
+        let manifest = Manifest {
+            version: 1,
+            name: "local.bin".into(),
+            size: 8,
+            chunk_size: 4,
+            chunk_hashes: leaves.iter().map(growl_core::hash_to_hex).collect(),
+            root_hash: growl_core::hash_to_hex(&merkle_root(&leaves).unwrap()),
+            algo: "fixed".into(),
+            product: None,
+            content_version: None,
+            price_usd_micros: None,
+            cover: None,
+            entry_path: None,
+            chunk_lengths: vec![],
+        };
+        let path = std::env::temp_dir().join(format!(
+            "growl-local-copy-{}",
+            Keypair::generate_ed25519().public().to_peer_id(),
+        ));
+        std::fs::write(&path, b"abcdefgh").unwrap();
+        assert!(local_file_is_verified(&path, &manifest));
+        std::fs::write(&path, b"abcdWXYZ").unwrap();
+        assert!(!local_file_is_verified(&path, &manifest));
+        std::fs::remove_file(path).unwrap();
     }
 }

@@ -22,7 +22,7 @@ type WalletId = "ethereum" | "ton";
 
 const WALLET_OPTIONS: { id: WalletId; name: string; wallets: string }[] = [
   { id: "ethereum", name: "Ethereum", wallets: "MetaMask, Rabby · EIP-6963 / EIP-1193" },
-  { id: "ton", name: "TON", wallets: "Tonkeeper, MyTonWallet · TON Connect" },
+  { id: "ton", name: "TON", wallets: "TON Connect · TON Proof" },
 ];
 
 const AUTH_COPY = {
@@ -41,7 +41,7 @@ const AUTH_COPY = {
     },
     connect: (wallet?: string) => `Подключить ${wallet ?? "кошелёк"}`,
     demoConnect: "Открыть демо-профиль",
-    tauriNotice: "Вход — только подпись сообщения. Если провайдер недоступен в WebView, Growl откроет локальную страницу в системном браузере. Без Project ID и внешнего сервера авторизации.",
+    tauriNotice: "Для TON выберите любой совместимый кошелёк с TON Proof в окне TON Connect и отсканируйте QR-код. После подтверждения на телефоне вход выполнится автоматически. Сессия хранится только в памяти, без Keychain и Project ID.",
     browserNotice: "Браузерный предпросмотр: кошелёк и TON Connect не используются. Доступен только локальный демо-профиль.",
     firstTime: "Впервые в Growl?",
     tutorialTrigger: "Как пользоваться сервисом",
@@ -89,7 +89,7 @@ const AUTH_COPY = {
     },
     connect: (wallet?: string) => `Connect ${wallet ?? "wallet"}`,
     demoConnect: "Open demo profile",
-    tauriNotice: "Message signature only. If the WebView has no provider, Growl opens a local page in your system browser. No Project ID or external auth server.",
+    tauriNotice: "Choose any TON Connect wallet with TON Proof support and scan the QR code. Growl signs you in automatically after confirmation on your phone. The session stays in memory only: no Keychain or Project ID.",
     browserNotice: "Browser preview: no wallet or TON Connect is used. Only a local demo profile is available.",
     firstTime: "New to Growl?",
     tutorialTrigger: "How it works",
@@ -377,7 +377,8 @@ export default function AuthView({ onAuthenticated }: { onAuthenticated: (outcom
           <button
             type="button"
             className="wallet-connect-button"
-            disabled={!selectedWallet || busy || (selectedWallet === "ethereum" && evmWallets.length > 0 && !selectedEvm)}
+            disabled={!selectedWallet || busy
+              || (selectedWallet === "ethereum" && evmWallets.length > 0 && !selectedEvm)}
             onClick={() => void connect()}
           >
             {busy ? <LoaderCircle className="spin" size={18} /> : <Wallet size={18} />}

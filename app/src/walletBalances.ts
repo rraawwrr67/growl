@@ -89,6 +89,10 @@ interface TonRpcResult {
 }
 
 function tonEndpoint(chainId: number): string {
+  const configuredChain = import.meta.env.VITE_TON_CHAIN_ID?.trim();
+  if (configuredChain && Number(configuredChain) !== chainId) {
+    throw new Error("VITE_TON_CHAIN_ID не совпадает с сетью кошелька.");
+  }
   if (import.meta.env.VITE_TON_API_URL) return import.meta.env.VITE_TON_API_URL;
   return chainId === -3
     ? "https://testnet.toncenter.com/api/v2/jsonRPC"
@@ -129,7 +133,7 @@ async function loadTonBalance(wallet: WalletIdentity): Promise<WalletBalance> {
     display: displayAmount(native, 9), error: null,
   }];
 
-  if (wallet.chainId === -239) {
+  if (wallet.chainId === -239 || wallet.chainId === -3) {
     try {
       const ownerSlice = beginCell().storeAddress(owner).endCell().toBoc().toString("base64");
       const walletResult = await tonRpc(wallet.chainId, "runGetMethod", {

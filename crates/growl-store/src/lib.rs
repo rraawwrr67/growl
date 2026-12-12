@@ -63,6 +63,8 @@ pub struct FileEntry {
     pub local_path: PathBuf,
     /// Full manifest JSON.
     pub manifest_json: String,
+    /// Extracted game directory when this content is launchable.
+    pub install_path: Option<PathBuf>,
 }
 
 /// Persistent per-node state.
@@ -100,8 +102,12 @@ impl Store {
             "INSERT INTO files (root_hash, name, size, chunk_size, role, local_path, manifest_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(root_hash) DO UPDATE SET
+                name = excluded.name,
+                size = excluded.size,
+                chunk_size = excluded.chunk_size,
                 role = excluded.role,
-                local_path = excluded.local_path",
+                local_path = excluded.local_path,
+                manifest_json = excluded.manifest_json",
             params![
                 manifest.root_hash,
                 manifest.name,
@@ -158,8 +164,11 @@ impl Store {
     pub fn get_file(&self, root_hash: &str) -> Result<FileEntry, StoreError> {
         self.conn
             .query_row(
-                "SELECT root_hash, name, size, chunk_size, role, local_path, manifest_json
-                 FROM files WHERE root_hash = ?1",
+                "SELECT files.root_hash, name, size, chunk_size, role, local_path, manifest_json,
+                        game_installations.install_path
+                 FROM files
+                 LEFT JOIN game_installations ON game_installations.root_hash = files.root_hash
+                 WHERE files.root_hash = ?1",
                 params![root_hash],
                 |row| {
                     Ok(FileEntry {
@@ -170,6 +179,7 @@ impl Store {
                         role: FileRole::from_str(&row.get::<_, String>(4)?),
                         local_path: PathBuf::from(row.get::<_, String>(5)?),
                         manifest_json: row.get(6)?,
+                        install_path: row.get::<_, Option<String>>(7)?.map(PathBuf::from),
                     })
                 },
             )
@@ -184,8 +194,11 @@ impl Store {
     /// List all tracked files.
     pub fn list_files(&self) -> Result<Vec<FileEntry>, StoreError> {
         let mut stmt = self.conn.prepare(
-            "SELECT root_hash, name, size, chunk_size, role, local_path, manifest_json
-             FROM files ORDER BY created_at DESC",
+            "SELECT files.root_hash, name, size, chunk_size, role, local_path, manifest_json,
+                    game_installations.install_path
+             FROM files
+             LEFT JOIN game_installations ON game_installations.root_hash = files.root_hash
+             ORDER BY created_at DESC",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(FileEntry {
@@ -196,6 +209,7 @@ impl Store {
                 role: FileRole::from_str(&row.get::<_, String>(4)?),
                 local_path: PathBuf::from(row.get::<_, String>(5)?),
                 manifest_json: row.get(6)?,
+                install_path: row.get::<_, Option<String>>(7)?.map(PathBuf::from),
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -233,6 +247,18 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// Record a verified, extracted game installation.
+    pub fn set_game_installation(&self, root_hash: &str, install_path: &Path) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO game_installations (root_hash, install_path) VALUES (?1, ?2)
+             ON CONFLICT(root_hash) DO UPDATE SET
+                install_path = excluded.install_path,
+                installed_at = datetime('now')",
+            params![root_hash, install_path.to_string_lossy()],
+        )?;
+        Ok(())
+    }
+
     /// Mark a fully-downloaded file as seeding and point it at the
     /// assembled file path.
     pub fn mark_complete(&self, root_hash: &str, final_path: &Path) -> Result<(), StoreError> {
@@ -261,6 +287,9 @@ mod tests {
             algo: "fixed".into(),
             product: None,
             content_version: None,
+            price_usd_micros: None,
+            cover: None,
+            entry_path: None,
             chunk_lengths: vec![],
         }
     }

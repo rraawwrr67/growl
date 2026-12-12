@@ -14,6 +14,7 @@ growl-core.workspace = true
 growl-store.workspace = true
 growl-p2p.workspace = true
 growl-econ.workspace = true
+growl-payments = { path = "../growl-payments" }
 libp2p.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

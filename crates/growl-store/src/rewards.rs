@@ -582,6 +582,9 @@ mod tests {
             algo: "fixed".into(),
             product: None,
             content_version: None,
+            price_usd_micros: None,
+            cover: None,
+            entry_path: None,
             chunk_lengths: vec![],
         };
         store

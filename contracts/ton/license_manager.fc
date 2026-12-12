@@ -18,6 +18,9 @@ const op::set_license_managers = 0x47524c05;
 }
 
 () recv_internal(int balance, int msg_value, cell in_msg_full, slice in_msg_body) impure {
+    if ((in_msg_body.slice_bits() == 1) & (in_msg_body.slice_refs() == 1)) {
+        in_msg_body = in_msg_body~load_ref().begin_parse();
+    }
     if (in_msg_body.slice_empty?()) { return (); }
     int op = in_msg_body~load_uint(32);
     in_msg_body~load_uint(64);
@@ -74,6 +77,11 @@ const op::set_license_managers = 0x47524c05;
         .store_uint(issued_at, 64).store_uint(next_state, 2).end_cell();
     licenses = licenses.udict_set_ref(256, purchase_id, updated);
     save_data(admin, purchase_manager, dispute_manager, licenses);
+}
+
+(slice, slice, slice) get_configuration() method_id {
+    (slice admin, slice purchase_manager, slice dispute_manager, _) = load_data();
+    return (admin, purchase_manager, dispute_manager);
 }
 
 cell get_license(int purchase_id) method_id {

@@ -84,13 +84,26 @@ CREATE TABLE IF NOT EXISTS web3_transfer_confirmations (
     status            TEXT NOT NULL CHECK (status IN ('pending', 'submitted', 'confirmed')),
     batch_id          INTEGER REFERENCES web3_settlement_batches(id),
     created_at_ms     INTEGER NOT NULL,
-    UNIQUE(purchase_id, chunk_hash),
     UNIQUE(purchase_id, chunk_index)
 );
 CREATE INDEX IF NOT EXISTS idx_web3_confirmations_pending
     ON web3_transfer_confirmations(status, batch_id, id);
 CREATE INDEX IF NOT EXISTS idx_web3_confirmations_batch
     ON web3_transfer_confirmations(batch_id);
+
+CREATE TABLE IF NOT EXISTS web3_settlement_reports (
+    purchase_id     TEXT PRIMARY KEY REFERENCES web3_purchases(id),
+    report_root     TEXT NOT NULL UNIQUE,
+    report_json     TEXT NOT NULL,
+    status          TEXT NOT NULL CHECK (status IN ('prepared', 'submitted', 'confirmed')),
+    transaction_ref TEXT,
+    failure_reason  TEXT,
+    created_at_ms   INTEGER NOT NULL,
+    submitted_at_ms INTEGER,
+    confirmed_at_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_web3_settlement_reports_status
+    ON web3_settlement_reports(status, created_at_ms);
 "#;
 
 pub struct PaymentStore {
@@ -111,6 +124,7 @@ impl PaymentStore {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
+        migrate_chunk_uniqueness(&conn)?;
         Ok(Self { conn })
     }
 
@@ -127,9 +141,22 @@ impl PaymentStore {
         {
             return Err(PaymentError::InvalidRequest("invalid product or price".to_owned()));
         }
+        let product_id = product.root_hash.to_lowercase();
+        let owned: Option<i64> = self.conn.query_row(
+            "SELECT 1 FROM web3_licenses WHERE profile_id = ?1 AND product_id = ?2 LIMIT 1",
+            params![profile.id, product_id],
+            |row| row.get(0),
+        ).optional()?;
+        if owned.is_some() {
+            return Err(PaymentError::InvalidRequest("product is already owned by this profile".to_owned()));
+        }
         let chain_id = match network {
             PaymentNetwork::Evm => BASE_CHAIN_ID,
-            PaymentNetwork::Ton => TON_MAINNET_CHAIN_ID,
+            PaymentNetwork::Ton => config.ton_chain_id,
+        };
+        let amount = match network {
+            PaymentNetwork::Evm => product.price_usd_micros.to_string(),
+            PaymentNetwork::Ton => config.ton_amount(product.price_usd_micros)?.to_string(),
         };
         let buyer_address = match network {
             PaymentNetwork::Evm => normalize_address(buyer_address)?,
@@ -160,18 +187,24 @@ impl PaymentStore {
         };
         let token_address = match network {
             PaymentNetwork::Evm => normalize_address(&config.evm_usdc_address)?,
+            PaymentNetwork::Ton if config.ton_asset == TonAsset::NativeTon => String::new(),
             PaymentNetwork::Ton => normalize_ton_address(&config.ton_usdt_master)?,
         };
         let now = now_ms()?;
         let purchase = Purchase {
             id: random_hex(32),
             profile_id: profile.id.clone(),
-            product_id: product.root_hash.to_lowercase(),
+            product_id,
             product_title: product.title.trim().to_owned(),
             network,
             chain_id,
-            asset: match network { PaymentNetwork::Evm => "USDC", PaymentNetwork::Ton => "USDT" }.to_owned(),
-            amount: product.price_usd_micros.to_string(),
+            asset: match network {
+                PaymentNetwork::Evm => "USDC",
+                PaymentNetwork::Ton if config.ton_asset == TonAsset::NativeTon => "TON",
+                PaymentNetwork::Ton if chain_id == -3 => "USDTT",
+                PaymentNetwork::Ton => "USDT",
+            }.to_owned(),
+            amount,
             price_usd_micros: product.price_usd_micros,
             buyer_address,
             seller_address,
@@ -335,6 +368,52 @@ impl PaymentStore {
     }
 }
 
+fn migrate_chunk_uniqueness(conn: &Connection) -> Result<(), PaymentError> {
+    let mut indexes = conn.prepare("PRAGMA index_list('web3_transfer_confirmations')")?;
+    let unique_indexes = indexes.query_map([], |row| {
+        Ok((row.get::<_, String>(1)?, row.get::<_, String>(3)?))
+    })?.collect::<Result<Vec<_>, _>>()?;
+    let mut legacy_hash_unique = false;
+    for (name, origin) in unique_indexes {
+        if origin != "u" { continue; }
+        let mut columns = conn.prepare(&format!("PRAGMA index_info('{name}')"))?;
+        let names = columns.query_map([], |row| row.get::<_, String>(2))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if names == ["purchase_id", "chunk_hash"] {
+            legacy_hash_unique = true;
+        }
+    }
+    if !legacy_hash_unique { return Ok(()); }
+    conn.execute_batch(r#"
+        BEGIN IMMEDIATE;
+        ALTER TABLE web3_transfer_confirmations RENAME TO web3_transfer_confirmations_hash_unique;
+        CREATE TABLE web3_transfer_confirmations (
+            id                INTEGER PRIMARY KEY,
+            purchase_id       TEXT NOT NULL REFERENCES web3_purchases(id),
+            chunk_index       INTEGER NOT NULL,
+            chunk_hash        TEXT NOT NULL,
+            bytes             INTEGER NOT NULL,
+            seeder_peer       TEXT NOT NULL,
+            seeder_account    TEXT NOT NULL,
+            attestation_json  TEXT NOT NULL,
+            merkle_proof_json TEXT NOT NULL,
+            status            TEXT NOT NULL CHECK (status IN ('pending', 'submitted', 'confirmed')),
+            batch_id          INTEGER REFERENCES web3_settlement_batches(id),
+            created_at_ms     INTEGER NOT NULL,
+            UNIQUE(purchase_id, chunk_index)
+        );
+        INSERT INTO web3_transfer_confirmations
+            SELECT * FROM web3_transfer_confirmations_hash_unique;
+        DROP TABLE web3_transfer_confirmations_hash_unique;
+        CREATE INDEX IF NOT EXISTS idx_web3_confirmations_pending
+            ON web3_transfer_confirmations(status, batch_id, id);
+        CREATE INDEX IF NOT EXISTS idx_web3_confirmations_batch
+            ON web3_transfer_confirmations(batch_id);
+        COMMIT;
+    "#)?;
+    Ok(())
+}
+
 pub(crate) fn purchase_by_id(conn: &Connection, id: &str) -> Result<Purchase, PaymentError> {
     conn.query_row(
         "SELECT id, profile_id, product_id, product_title, network, chain_id, asset, amount,
@@ -439,6 +518,9 @@ mod tests {
             tx_hash: hash.clone(), block_number: Some(100), confirmations: 5,
         }).unwrap();
         assert_eq!(confirmed.status, PaymentStatus::Confirmed);
+        assert!(store.create_purchase(
+            &profile, &product(), PaymentNetwork::Evm, &profile.wallets[0].address, &config(),
+        ).is_err());
         let license = confirmed.license.unwrap();
         let again = store.apply_verification(&first.id, &profile.id, Verification::Confirmed {
             tx_hash: hash, block_number: Some(100), confirmations: 6,
@@ -461,6 +543,22 @@ mod tests {
         ).unwrap();
         assert!(matches!(store.get_purchase(&purchase.id, "other"), Err(PaymentError::Unauthorized)));
         assert_eq!(store.get_purchase(&purchase.id, &profile.id).unwrap().status, PaymentStatus::Expired);
+    }
+
+    #[test]
+    fn ton_testnet_requires_a_testnet_wallet_and_records_chain_id() {
+        let store = PaymentStore::open_in_memory().unwrap();
+        let mut profile = profile();
+        let config = PaymentConfig { ton_chain_id: -3, ..config() };
+        assert!(store.create_purchase(
+            &profile, &product(), PaymentNetwork::Ton, &profile.wallets[1].address, &config,
+        ).is_err());
+
+        profile.wallets[1].chain_id = -3;
+        let purchase = store.create_purchase(
+            &profile, &product(), PaymentNetwork::Ton, &profile.wallets[1].address, &config,
+        ).unwrap();
+        assert_eq!(purchase.chain_id, -3);
     }
 
     #[test]

@@ -1,0 +1,21 @@
+{
+  "network": "testnet",
+  "chainId": -3,
+  "admin": "EQDwfnws5Hqft0-MAzqIuooXsUwYyqDpVbrKjJuPv2Wsicmw",
+  "arbitrator": "EQDwfnws5Hqft0-MAzqIuooXsUwYyqDpVbrKjJuPv2Wsicmw",
+  "jettonMaster": null,
+  "asset": "TON",
+  "purchaseJettonWallet": null,
+  "escrowJettonWallet": null,
+  "contracts": {
+    "content_registry": "EQCwUw33aeHFfNTffO30Xe5nkir-wbo2b_HrMWwT3w6274Ar",
+    "purchase_manager": "EQCa8EVimrzmGsh8Tl1AYbw1xuuqoYKACJq9wrqrZULgAMZx",
+    "license_manager": "EQBNJLUSAyRoRHObKaOK1XaKiAfY2EoxikdhirxisyjlznM-",
+    "distribution_escrow": "EQAVAvGIfkg_kNP311hWef_gdzroDDKzk72H5uwRJnCntzR3",
+    "dispute_manager": "EQAXQG4mUQedINQPCw9kyTZ1VfziEu1iizN_OgeL9BTao_5y"
+  },
+  "deploymentHash": null,
+  "configurationHash": "aIFBvH4PHZBB64nlYsdK9wEaYMNtrz1CHcDEDT1IA3Y=",
+  "explorer": "https://testnet.tonviewer.com/EQDwfnws5Hqft0-MAzqIuooXsUwYyqDpVbrKjJuPv2Wsicmw",
+  "createdAt": "2026-12-03T03:35:05.799Z"
+}

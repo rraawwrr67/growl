@@ -13,10 +13,12 @@ mod ton;
 
 pub use model::*;
 pub use settlement::{
-    encode_evm_settlement_batch, ConfirmationOutcome, SettlementBatch, SettlementItem,
-    MAX_SETTLEMENT_BATCH_SIZE,
+    encode_evm_settlement_report, verify_settlement_evidence, ConfirmationOutcome,
+    DownloadCompletion, ReceiptCommitment, SeederSettlement, SettlementEvidence, SettlementReport,
+    SettlementStatus, TransferEvidence, DOWNLOAD_SETTLEMENT_WINDOW_MS, MAX_SETTLEMENT_RECIPIENTS,
 };
 pub use store::PaymentStore;
+pub use ton::normalize_ton_address;
 
 /// Verify a submitted purchase against its configured blockchain provider.
 /// `Pending` is a normal result and is safe to poll again.

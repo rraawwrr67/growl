@@ -4,22 +4,25 @@
 const op::register_product = 0x47525001;
 const op::update_product = 0x47525002;
 const op::product_terms = 0x47525003;
+const op::set_purchase_manager = 0x47525004;
 
-(slice, cell) load_data() inline {
+(slice, slice, cell) load_data() inline {
     slice data = get_data().begin_parse();
-    return (data~load_msg_addr(), data~load_dict());
+    return (data~load_msg_addr(), data~load_msg_addr(), data~load_dict());
 }
 
-() save_data(slice purchase_manager, cell products) impure inline {
-    set_data(begin_cell().store_slice(purchase_manager).store_dict(products).end_cell());
+() save_data(slice admin, slice purchase_manager, cell products) impure inline {
+    set_data(begin_cell().store_slice(admin).store_slice(purchase_manager).store_dict(products).end_cell());
 }
 
-() send_terms(slice purchase_manager, int product_id, slice author, int price, int reward, int active, int metadata) impure inline {
+() send_terms(slice purchase_manager, int product_id, slice author, int price, int reward, int active,
+        int metadata, int product_size, int content_version) impure inline {
     cell body = begin_cell()
         .store_uint(op::product_terms, 32).store_uint(0, 64)
         .store_uint(product_id, 256).store_slice(author)
         .store_coins(price).store_coins(reward).store_uint(active, 1)
-        .store_uint(metadata, 256).end_cell();
+        .store_uint(metadata, 256).store_ref(begin_cell()
+            .store_uint(product_size, 64).store_uint(content_version, 64).end_cell()).end_cell();
     cell message = begin_cell()
         .store_uint(0x18, 6).store_slice(purchase_manager).store_coins(10000000)
         .store_uint(0, 107).store_uint(1, 1).store_ref(body).end_cell();
@@ -27,20 +30,32 @@ const op::product_terms = 0x47525003;
 }
 
 () recv_internal(int balance, int msg_value, cell in_msg_full, slice in_msg_body) impure {
+    if ((in_msg_body.slice_bits() == 1) & (in_msg_body.slice_refs() == 1)) {
+        in_msg_body = in_msg_body~load_ref().begin_parse();
+    }
     if (in_msg_body.slice_empty?()) { return (); }
     int op = in_msg_body~load_uint(32);
     int query_id = in_msg_body~load_uint(64);
     slice full_message = in_msg_full.begin_parse();
     full_message~skip_bits(4);
     slice sender = full_message~load_msg_addr();
-    (slice purchase_manager, cell products) = load_data();
+    (slice admin, slice purchase_manager, cell products) = load_data();
+
+    if (op == op::set_purchase_manager) {
+        throw_unless(403, equal_slice_bits(sender, admin));
+        purchase_manager = in_msg_body~load_msg_addr();
+        save_data(admin, purchase_manager, products);
+        return ();
+    }
 
     throw_unless(400, (op == op::register_product) | (op == op::update_product));
     int product_id = in_msg_body~load_uint(256);
     int metadata = in_msg_body~load_uint(256);
     int price = in_msg_body~load_coins();
     int reward = in_msg_body~load_coins();
-    throw_unless(402, (price > 0) & (reward > 0));
+    int product_size = in_msg_body~load_uint(64);
+    int content_version = in_msg_body~load_uint(64);
+    throw_unless(402, (price > 0) & (reward > 0) & (product_size > 0));
     (cell existing, int found) = products.udict_get_ref?(256, product_id);
     slice author = sender;
     int active = 1;
@@ -62,14 +77,22 @@ const op::product_terms = 0x47525003;
 
     cell product = begin_cell()
         .store_slice(author).store_coins(price).store_coins(reward)
-        .store_uint(active, 1).store_uint(metadata, 256).end_cell();
+        .store_uint(active, 1).store_uint(metadata, 256)
+        .store_ref(begin_cell().store_uint(product_size, 64)
+            .store_uint(content_version, 64).end_cell()).end_cell();
     products = products.udict_set_ref(256, product_id, product);
-    save_data(purchase_manager, products);
-    send_terms(purchase_manager, product_id, author, price, reward, active, metadata);
+    save_data(admin, purchase_manager, products);
+    send_terms(purchase_manager, product_id, author, price, reward, active, metadata,
+        product_size, content_version);
+}
+
+(slice, slice) get_configuration() method_id {
+    (slice admin, slice purchase_manager, _) = load_data();
+    return (admin, purchase_manager);
 }
 
 cell get_product(int product_id) method_id {
-    (_, cell products) = load_data();
+    (_, _, cell products) = load_data();
     (cell product, int found) = products.udict_get_ref?(256, product_id);
     throw_unless(404, found);
     return product;

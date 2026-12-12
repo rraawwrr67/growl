@@ -10,8 +10,10 @@ mod ton;
 
 pub use erc1271::verify_erc1271;
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::{rngs::OsRng, RngCore};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -21,8 +23,9 @@ use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use thiserror::Error;
 
 const CHALLENGE_TTL_MS: i64 = 5 * 60 * 1000;
+const TON_CHALLENGE_TTL_MS: i64 = 10 * 60 * 1000;
+const TON_CHALLENGE_TTL: Duration = Duration::from_millis(TON_CHALLENGE_TTL_MS as u64);
 const SESSION_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
-const TON_CLOCK_SKEW_SECONDS: u64 = 120;
 const EVM_DOMAIN_SUFFIX: &str = " wants you to sign in with your Ethereum account:";
 
 const SCHEMA: &str = r#"
@@ -242,6 +245,7 @@ pub struct AuthStore {
     conn: Connection,
     domain: String,
     uri: String,
+    ton_attempt_deadlines: Mutex<HashMap<String, Instant>>,
 }
 
 impl AuthStore {
@@ -266,10 +270,14 @@ impl AuthStore {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.execute_batch(SCHEMA)?;
+        // A monotonic deadline belongs to one process. Pending attempts from
+        // an earlier process must never become valid after an application restart.
+        conn.execute("DELETE FROM auth_challenges", [])?;
         Ok(Self {
             conn,
             domain: "growl.app".to_owned(),
             uri: "https://growl.app".to_owned(),
+            ton_attempt_deadlines: Mutex::new(HashMap::new()),
         })
     }
 
@@ -347,11 +355,28 @@ impl AuthStore {
 
     pub fn create_ton_challenge(&self) -> Result<AuthChallenge, AuthError> {
         let now = now_ms()?;
+        let monotonic_now = Instant::now();
         let issued = OffsetDateTime::from_unix_timestamp(now / 1000)
             .map_err(|_| AuthError::InvalidClock)?;
-        let expires = issued + time::Duration::milliseconds(CHALLENGE_TTL_MS);
+        let expires = issued + time::Duration::milliseconds(TON_CHALLENGE_TTL_MS);
         let id = random_hex(16);
         let nonce = random_hex(32);
+        let mut deadlines = self
+            .ton_attempt_deadlines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let expired_ids = deadlines
+            .iter()
+            .filter(|(_, deadline)| **deadline <= monotonic_now)
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for expired_id in expired_ids {
+            self.conn.execute(
+                "DELETE FROM auth_challenges WHERE id = ?1 AND network = 'ton'",
+                [&expired_id],
+            )?;
+            deadlines.remove(&expired_id);
+        }
         self.conn.execute(
             "INSERT INTO auth_challenges
              (id, network, nonce, payload, domain, uri, issued_at_ms, expires_at_ms)
@@ -363,9 +388,11 @@ impl AuthStore {
                 self.domain,
                 self.uri,
                 now,
-                now + CHALLENGE_TTL_MS
+                now + TON_CHALLENGE_TTL_MS
             ],
         )?;
+        deadlines.insert(id.clone(), monotonic_now + TON_CHALLENGE_TTL);
+        drop(deadlines);
         Ok(AuthChallenge {
             id,
             network: WalletNetwork::Ton,
@@ -476,26 +503,42 @@ impl AuthStore {
         proof: &TonProof,
         link_token: Option<&str>,
     ) -> Result<AuthOutcome, AuthError> {
+        let monotonic_now = Instant::now();
+        let expired = {
+            let deadlines = self
+                .ton_attempt_deadlines
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let deadline = deadlines.get(challenge_id).ok_or(AuthError::InvalidChallenge)?;
+            monotonic_now >= *deadline
+        };
+        if expired {
+            self.conn.execute(
+                "DELETE FROM auth_challenges WHERE id = ?1 AND network = 'ton'",
+                [challenge_id],
+            )?;
+            self.ton_attempt_deadlines
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(challenge_id);
+            return Err(AuthError::ChallengeExpired);
+        }
+
         let challenge = self.challenge(challenge_id, WalletNetwork::Ton)?;
         let now = now_ms()?;
-        ensure_fresh(&challenge, now)?;
         if !matches!(account.chain.as_str(), "-239" | "-3") {
             return Err(AuthError::InvalidChain);
         }
-        let now_seconds = (now / 1000).max(0) as u64;
-        let earliest = (challenge.issued_at_ms / 1000).max(0) as u64;
-        if proof.timestamp < earliest.saturating_sub(TON_CLOCK_SKEW_SECONDS)
-            || proof.timestamp > now_seconds.saturating_add(TON_CLOCK_SKEW_SECONDS)
-        {
-            return Err(AuthError::InvalidProof);
-        }
+        // The signed timestamp is verified as part of the message, but wallet
+        // and desktop clocks can differ by hours. Freshness comes from the
+        // random single-use payload and this process's monotonic deadline.
         let payload = challenge.payload.as_deref().ok_or(AuthError::InvalidProof)?;
         let (address, public_key) =
             ton::verify_proof(account, &challenge.domain, payload, proof)?;
         let normalized_address = format!("{}:{}", address.workchain, hex::encode(address.hash));
         let chain_id = account.chain.parse::<i64>().map_err(|_| AuthError::InvalidChain)?;
         let wallet_key = format!("ton:{chain_id}:{normalized_address}");
-        self.complete_auth(
+        let outcome = self.complete_auth(
             challenge_id,
             wallet_key,
             WalletNetwork::Ton,
@@ -504,7 +547,12 @@ impl AuthStore {
             Some(public_key),
             link_token,
             now,
-        )
+        )?;
+        self.ton_attempt_deadlines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(challenge_id);
+        Ok(outcome)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -520,14 +568,26 @@ impl AuthStore {
         now: i64,
     ) -> Result<AuthOutcome, AuthError> {
         let tx = self.conn.unchecked_transaction()?;
-        let consumed = tx.execute(
-            "DELETE FROM auth_challenges WHERE id = ?1 AND expires_at_ms > ?2",
-            params![challenge_id, now],
-        )?;
+        // Consuming the nonce is the replay guard and remains atomic. TON does
+        // not consult wall-clock expiry here: its deadline is monotonic and was
+        // checked before verifying the wallet's signature.
+        let consumed = match network {
+            WalletNetwork::Ton => tx.execute(
+                "DELETE FROM auth_challenges WHERE id = ?1 AND network = 'ton'",
+                [challenge_id],
+            )?,
+            WalletNetwork::Evm => tx.execute(
+                "DELETE FROM auth_challenges WHERE id = ?1 AND expires_at_ms > ?2",
+                params![challenge_id, now],
+            )?,
+        };
         if consumed != 1 {
             return Err(AuthError::InvalidChallenge);
         }
-        tx.execute("DELETE FROM auth_challenges WHERE expires_at_ms <= ?1", [now])?;
+        tx.execute(
+            "DELETE FROM auth_challenges WHERE network = 'evm' AND expires_at_ms <= ?1",
+            [now],
+        )?;
         tx.execute("DELETE FROM auth_sessions WHERE expires_at_ms <= ?1", [now])?;
 
         let linked_existing_profile = link_token.is_some();
@@ -617,6 +677,14 @@ impl AuthStore {
         self.conn.execute(
             "DELETE FROM auth_sessions WHERE token_hash = ?1",
             [token_hash(token)],
+        )?;
+        Ok(())
+    }
+
+    pub fn logout_other_sessions(&self, current_token: &str) -> Result<(), AuthError> {
+        self.conn.execute(
+            "DELETE FROM auth_sessions WHERE token_hash <> ?1",
+            [token_hash(current_token)],
         )?;
         Ok(())
     }
@@ -847,13 +915,24 @@ mod tests {
         (address, general_purpose::STANDARD.encode(boc))
     }
 
-    fn ton_login(store: &AuthStore, token: Option<&str>) -> AuthOutcome {
+    fn signed_ton_attempt(
+        store: &AuthStore,
+        seed: [u8; 32],
+    ) -> (AuthChallenge, TonAccount, TonProof) {
+        signed_ton_attempt_with_clock_offset(store, seed, 0)
+    }
+
+    fn signed_ton_attempt_with_clock_offset(
+        store: &AuthStore,
+        seed: [u8; 32],
+        clock_offset_seconds: i64,
+    ) -> (AuthChallenge, TonAccount, TonProof) {
         let challenge = store.create_ton_challenge().unwrap();
-        let signing = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
         let public_key = signing.verifying_key().to_bytes();
         let (raw_address, wallet_state_init) = ton_state_init(public_key);
         let address_hash = hex::decode(raw_address.split(':').nth(1).unwrap()).unwrap();
-        let timestamp = now_ms().unwrap() as u64 / 1000;
+        let timestamp = (now_ms().unwrap() / 1000 + clock_offset_seconds).max(0) as u64;
         let domain = TonDomain {
             length_bytes: "growl.app".len() as u32,
             value: "growl.app".to_owned(),
@@ -870,24 +949,36 @@ mod tests {
         signed.extend_from_slice(b"ton-connect");
         signed.extend_from_slice(&Sha256::digest(&message));
         let signature = signing.sign(&Sha256::digest(&signed));
+        (
+            challenge,
+            TonAccount {
+                address: raw_address,
+                chain: "-239".to_owned(),
+                public_key: Some(hex::encode(public_key)),
+                wallet_state_init,
+            },
+            TonProof {
+                timestamp,
+                domain,
+                payload,
+                signature: general_purpose::STANDARD.encode(signature.to_bytes()),
+            },
+        )
+    }
+
+    fn ton_login_with_seed(
+        store: &AuthStore,
+        token: Option<&str>,
+        seed: [u8; 32],
+    ) -> AuthOutcome {
+        let (challenge, account, proof) = signed_ton_attempt(store, seed);
         store
-            .verify_ton(
-                &challenge.id,
-                &TonAccount {
-                    address: raw_address,
-                    chain: "-239".to_owned(),
-                    public_key: Some(hex::encode(public_key)),
-                    wallet_state_init,
-                },
-                &TonProof {
-                    timestamp,
-                    domain,
-                    payload,
-                    signature: general_purpose::STANDARD.encode(signature.to_bytes()),
-                },
-                token,
-            )
+            .verify_ton(&challenge.id, &account, &proof, token)
             .unwrap()
+    }
+
+    fn ton_login(store: &AuthStore, token: Option<&str>) -> AuthOutcome {
+        ton_login_with_seed(store, token, [9; 32])
     }
 
     #[test]
@@ -1001,6 +1092,151 @@ mod tests {
             store.verify_ton(&challenge.id, &account, &proof, None),
             Err(AuthError::InvalidProof)
         ));
+    }
+
+    #[test]
+    fn ton_rejects_invalid_signature_without_consuming_challenge() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let (challenge, account, mut proof) = signed_ton_attempt(&store, [31; 32]);
+        let valid_signature = proof.signature.clone();
+        proof.signature = general_purpose::STANDARD.encode([0; 64]);
+        assert!(matches!(
+            store.verify_ton(&challenge.id, &account, &proof, None),
+            Err(AuthError::InvalidSignature)
+        ));
+
+        proof.signature = valid_signature;
+        assert!(store.verify_ton(&challenge.id, &account, &proof, None).is_ok());
+    }
+
+    #[test]
+    fn ton_rejects_wrong_domain() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let (challenge, account, mut proof) = signed_ton_attempt(&store, [32; 32]);
+        proof.domain.value = "evil.app".to_owned();
+        proof.domain.length_bytes = proof.domain.value.len() as u32;
+        assert!(matches!(
+            store.verify_ton(&challenge.id, &account, &proof, None),
+            Err(AuthError::InvalidProof)
+        ));
+    }
+
+    #[test]
+    fn ton_rejects_proof_from_another_challenge() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let (_, account, proof) = signed_ton_attempt(&store, [33; 32]);
+        let other_challenge = store.create_ton_challenge().unwrap();
+        assert_ne!(proof.payload, other_challenge.payload.clone().unwrap());
+        assert!(matches!(
+            store.verify_ton(&other_challenge.id, &account, &proof, None),
+            Err(AuthError::InvalidProof)
+        ));
+    }
+
+    #[test]
+    fn ton_accepts_signed_wallet_clock_skew() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let (past_challenge, past_account, past_proof) =
+            signed_ton_attempt_with_clock_offset(&store, [34; 32], -39_581);
+        assert!(store.verify_ton(&past_challenge.id, &past_account, &past_proof, None).is_ok());
+
+        let (future_challenge, future_account, future_proof) =
+            signed_ton_attempt_with_clock_offset(&store, [45; 32], 39_581);
+        assert!(store.verify_ton(&future_challenge.id, &future_account, &future_proof, None).is_ok());
+    }
+
+    #[test]
+    fn ton_timestamp_remains_signature_checked() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let (challenge, account, mut proof) = signed_ton_attempt(&store, [46; 32]);
+        proof.timestamp += 1;
+        assert!(matches!(
+            store.verify_ton(&challenge.id, &account, &proof, None),
+            Err(AuthError::InvalidSignature)
+        ));
+    }
+
+    #[test]
+    fn ton_wall_clock_expiry_does_not_override_active_monotonic_attempt() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let (challenge, account, proof) = signed_ton_attempt(&store, [35; 32]);
+        store
+            .conn
+            .execute(
+                "UPDATE auth_challenges SET expires_at_ms = 0 WHERE id = ?1",
+                [&challenge.id],
+            )
+            .unwrap();
+        assert!(store.verify_ton(&challenge.id, &account, &proof, None).is_ok());
+    }
+
+    #[test]
+    fn ton_rejects_expired_monotonic_challenge() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let (challenge, account, proof) = signed_ton_attempt(&store, [47; 32]);
+        store
+            .ton_attempt_deadlines
+            .lock()
+            .unwrap()
+            .insert(challenge.id.clone(), Instant::now() - Duration::from_secs(1));
+        assert!(matches!(
+            store.verify_ton(&challenge.id, &account, &proof, None),
+            Err(AuthError::ChallengeExpired)
+        ));
+    }
+
+    #[test]
+    fn ton_session_restores_logout_revokes_and_proof_cannot_be_replayed() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let (challenge, account, proof) = signed_ton_attempt(&store, [36; 32]);
+        let outcome = store.verify_ton(&challenge.id, &account, &proof, None).unwrap();
+        let restored = store.resume_auth_session(&outcome.token).unwrap();
+        assert_eq!(restored.profile.id, outcome.profile.id);
+        assert_eq!(restored.profile.wallets[0].address, account.address);
+        assert!(matches!(
+            store.verify_ton(&challenge.id, &account, &proof, None),
+            Err(AuthError::InvalidChallenge)
+        ));
+
+        store.logout(&outcome.token).unwrap();
+        assert!(matches!(
+            store.resume_auth_session(&outcome.token),
+            Err(AuthError::InvalidSession)
+        ));
+    }
+
+    #[test]
+    fn replacing_saved_session_revokes_previous_backend_token() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let first = ton_login_with_seed(&store, None, [49; 32]);
+        let second = ton_login_with_seed(&store, None, [50; 32]);
+        assert_ne!(first.profile.id, second.profile.id);
+        assert!(store.resume_auth_session(&first.token).is_ok());
+
+        store.logout_other_sessions(&second.token).unwrap();
+
+        assert!(matches!(
+            store.resume_auth_session(&first.token),
+            Err(AuthError::InvalidSession)
+        ));
+        let restored = store.resume_auth_session(&second.token).unwrap();
+        assert_eq!(restored.token, second.token);
+        assert_eq!(restored.profile.id, second.profile.id);
+    }
+
+    #[test]
+    fn ton_proof_of_other_users_wallet_cannot_be_linked() {
+        let store = AuthStore::open_in_memory().unwrap();
+        let first = ton_login_with_seed(&store, None, [37; 32]);
+        let second = ton_login_with_seed(&store, None, [38; 32]);
+        assert_ne!(first.profile.id, second.profile.id);
+
+        let (challenge, account, proof) = signed_ton_attempt(&store, [37; 32]);
+        assert!(matches!(
+            store.verify_ton(&challenge.id, &account, &proof, Some(&second.token)),
+            Err(AuthError::WalletAlreadyLinked)
+        ));
+        assert_eq!(store.resume_session(&second.token).unwrap().wallets.len(), 1);
     }
 
     #[test]
@@ -1127,6 +1363,31 @@ mod tests {
             store.resume_auth_session(&login.token),
             Err(AuthError::InvalidSession)
         ));
+    }
+
+    #[test]
+    fn pending_ton_attempt_is_invalidated_on_database_reopen() {
+        let path = std::env::temp_dir().join(format!("growl-auth-{}.db", random_hex(8)));
+        let (challenge, account, proof) = {
+            let store = AuthStore::open(&path).unwrap();
+            signed_ton_attempt(&store, [48; 32])
+        };
+
+        let reopened = AuthStore::open(&path).unwrap();
+        assert!(matches!(
+            reopened.verify_ton(&challenge.id, &account, &proof, None),
+            Err(AuthError::InvalidChallenge)
+        ));
+        let pending = reopened.conn.query_row(
+            "SELECT COUNT(*) FROM auth_challenges WHERE id = ?1",
+            [&challenge.id],
+            |row| row.get::<_, i64>(0),
+        ).unwrap();
+        assert_eq!(pending, 0);
+        drop(reopened);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{}", path.display(), suffix));
+        }
     }
 
     #[test]

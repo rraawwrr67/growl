@@ -82,7 +82,6 @@ contract DisputeManager {
             if (
                 msg.sender != purchase.buyer && msg.sender != purchase.seller && msg.sender != seeder
             ) revert Unauthorized();
-            if (distributionEscrow.pendingReward(purchaseId, seeder) == 0) revert RewardNotFound();
         }
 
         disputeId = nextDisputeId++;
@@ -106,22 +105,20 @@ contract DisputeManager {
         if (dispute.state != State.Open) revert DisputeNotOpen();
 
         PurchaseManager.Purchase memory purchase = purchaseManager.getPurchase(dispute.purchaseId);
-        uint256 refunded;
+        uint256 refunded = distributionEscrow.resolveDispute(
+            dispute.purchaseId, purchase.buyer, uphold
+        );
+        purchaseManager.markDisputeResolved(dispute.purchaseId, uphold);
         if (uphold) {
             dispute.state = State.Upheld;
             if (dispute.seeder == address(0)) {
-                refunded = distributionEscrow.refundUnspent(dispute.purchaseId, purchase.buyer);
                 licenseManager.revoke(dispute.purchaseId);
                 purchaseResolved[dispute.purchaseId] = true;
-            } else {
-                refunded = distributionEscrow.pendingReward(dispute.purchaseId, dispute.seeder);
-                distributionEscrow.cancelPendingReward(dispute.purchaseId, dispute.seeder, purchase.buyer);
             }
         } else {
             dispute.state = State.Rejected;
             if (dispute.seeder == address(0)) licenseManager.unfreeze(dispute.purchaseId);
         }
-        distributionEscrow.unfreezePurchase(dispute.purchaseId);
         activeDisputes[dispute.purchaseId] = 0;
         emit DisputeResolved(disputeId, dispute.state, refunded);
     }

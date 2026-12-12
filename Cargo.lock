@@ -1110,6 +1110,7 @@ dependencies = [
  "growl-core",
  "growl-econ",
  "growl-p2p",
+ "growl-payments",
  "growl-store",
  "hex",
  "libp2p",
@@ -1189,6 +1190,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tonlib-core",
+ "tracing",
 ]
 
 [[package]]

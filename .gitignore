@@ -12,5 +12,6 @@ growl-data/
 .tools/
 .kimi-input/
 *.part
+/Ideas/*.spp
 .DS_Store
 ._*

@@ -32,6 +32,7 @@ import { useLanguage, useTranslation } from "./language";
 interface ProductFile {
   rootHash: string;
   name: string;
+  priceUsdMicros?: number | null;
 }
 
 const STATUS_COPY = {
@@ -72,6 +73,7 @@ export default function PaymentsView({
   authToken,
   walletProfile,
   files,
+  requestedProductHash,
   demo,
   onNotice,
   onDownload,
@@ -79,6 +81,7 @@ export default function PaymentsView({
   authToken: string;
   walletProfile: Web3Profile;
   files: ProductFile[];
+  requestedProductHash?: string | null;
   demo: boolean;
   onNotice: (message: string) => void;
   onDownload: (rootHash: string, purchaseId: string) => void;
@@ -98,9 +101,9 @@ export default function PaymentsView({
   const load = useCallback(async () => {
     if (demo) {
       const products = files.map((file) => ({
-        rootHash: file.rootHash, title: file.name, priceUsdMicros: 4_990_000,
+        rootHash: file.rootHash, title: file.name, priceUsdMicros: file.priceUsdMicros ?? 4_990_000,
       }));
-      setCatalog({ products, evmEnabled: true, tonEnabled: true });
+      setCatalog({ products, evmEnabled: true, tonEnabled: true, tonChainId: -239, tonAsset: "USDT" });
       setProductHash((value) => value || products[0]?.rootHash || "");
       return;
     }
@@ -112,13 +115,18 @@ export default function PaymentsView({
       setPurchases(nextPurchases);
       setProductHash((value) => value || nextCatalog.products[0]?.rootHash || "");
       setCurrent((value) => value ? nextPurchases.find((item) => item.id === value.id) ?? value : null);
-      setError(null);
     } catch (loadError) {
       setError(String(loadError));
     }
   }, [authToken, demo, files]);
 
   useEffect(() => { void load(); }, [load]);
+
+  useEffect(() => {
+    if (!requestedProductHash) return;
+    setProductHash(requestedProductHash);
+    setCurrent(null);
+  }, [requestedProductHash]);
 
   useEffect(() => {
     if (demo) saveDemoPurchases(walletProfile.id, purchases);
@@ -151,9 +159,16 @@ export default function PaymentsView({
     () => catalog?.products.find((product) => product.rootHash === productHash) ?? null,
     [catalog, productHash],
   );
+  const selectedOwnedPurchase = purchases.find((purchase) =>
+    purchase.productId === selectedProduct?.rootHash && purchase.status === "confirmed" && purchase.license,
+  ) ?? null;
+  const paymentAsset = network === "evm" ? "USDC" : catalog?.tonAsset ?? "USDT";
+  const selectedAmount = selectedProduct && network === "ton" && paymentAsset === "TON"
+    ? (BigInt(selectedProduct.priceUsdMicros) * 1000n).toString()
+    : selectedProduct?.priceUsdMicros.toString() ?? "0";
   const paymentWallets = useMemo(() => walletProfile.wallets.filter((wallet) =>
-    wallet.network === network && (network === "evm" || wallet.chainId === -239),
-  ), [network, walletProfile.wallets]);
+    wallet.network === network && (network === "evm" || wallet.chainId === (catalog?.tonChainId ?? -239)),
+  ), [network, walletProfile.wallets, catalog?.tonChainId]);
   const walletAvailable = paymentWallets.length > 0;
   const networkEnabled = network === "evm" ? catalog?.evmEnabled : catalog?.tonEnabled;
 
@@ -172,6 +187,10 @@ export default function PaymentsView({
   }, []);
 
   const create = async () => {
+    if (selectedOwnedPurchase) {
+      setCurrent(selectedOwnedPurchase);
+      return;
+    }
     if (!selectedProduct || !paymentAddress || busy) return;
     setBusy(true);
     setError(null);
@@ -274,7 +293,7 @@ export default function PaymentsView({
           setNetwork("ton");
           setError(null);
         }} aria-pressed={network === "ton"}>
-          <span className="network-symbol ton">◆</span><span><strong>TON</strong><small>TON Connect · USDT Jetton</small></span>
+          <span className="network-symbol ton">◆</span><span><strong>TON {catalog?.tonChainId === -3 ? "Testnet" : "Mainnet"}</strong><small>TON Connect · {catalog?.tonAsset === "TON" ? "Native TON" : catalog?.tonChainId === -3 ? "USDTT Testnet Jetton" : "USDT Jetton"}</small></span>
           {catalog && <i className={catalog.tonEnabled ? "ready" : ""}>{catalog.tonEnabled ? t("Готово", "Ready") : t("Не настроено", "Not configured")}</i>}
         </button>
       </section>
@@ -287,7 +306,7 @@ export default function PaymentsView({
               {catalog.products.map((product) => (
                 <button type="button" key={product.rootHash} className={productHash === product.rootHash ? "active" : ""} onClick={() => setProductHash(product.rootHash)}>
                   <FileBox size={21} /><span><strong>{product.title}</strong><small title={product.rootHash}>{short(product.rootHash)}</small></span>
-                  <b>{formatTokenAmount(product.priceUsdMicros.toString())} <small>USD</small></b>
+                  <b>{formatTokenAmount(network === "ton" && paymentAsset === "TON" ? (BigInt(product.priceUsdMicros) * 1000n).toString() : product.priceUsdMicros.toString(), paymentAsset)} <small>{paymentAsset}</small></b>
                   {productHash === product.rootHash && <Check size={17} />}
                 </button>
               ))}
@@ -304,11 +323,22 @@ export default function PaymentsView({
               <small>{t("Авторизация профиля не выбирает сеть оплаты автоматически.", "Profile authentication does not automatically select the payment network.")}</small>
             </label>
           )}
-          {!walletAvailable && <p className="payment-warning"><Wallet size={16} /> {t(`Сначала привяжите ${network === "evm" ? "EVM" : "TON Mainnet"}-кошелёк в профиле.`, `Link a ${network === "evm" ? "EVM" : "TON Mainnet"} wallet in your profile first.`)}</p>}
-          {walletAvailable && !networkEnabled && <p className="payment-warning"><ShieldCheck size={16} /> {t("Для этой сети нужно задать адреса контракта и продавца в конфигурации.", "The contract and seller addresses must be configured for this network.")}</p>}
-          <button type="button" className="checkout-button" disabled={!selectedProduct || !paymentAddress || !walletAvailable || !networkEnabled || busy} onClick={() => void create()}>
-            {busy ? <LoaderCircle className="spin" size={18} /> : <ChevronRight size={18} />}
-            {selectedProduct ? t(`Создать счёт на ${formatTokenAmount(selectedProduct.priceUsdMicros.toString())} ${network === "evm" ? "USDC" : "USDT"}`, `Create an invoice for ${formatTokenAmount(selectedProduct.priceUsdMicros.toString())} ${network === "evm" ? "USDC" : "USDT"}`) : t("Выберите продукт", "Choose a product")}
+          {!selectedOwnedPurchase && !walletAvailable && <p className="payment-warning"><Wallet size={16} /> {t(`Сначала привяжите ${network === "evm" ? "EVM" : "TON Mainnet"}-кошелёк в профиле.`, `Link a ${network === "evm" ? "EVM" : "TON Mainnet"} wallet in your profile first.`)}</p>}
+          {!selectedOwnedPurchase && walletAvailable && !networkEnabled && <p className="payment-warning"><ShieldCheck size={16} /> {t("Для этой сети нужно задать адреса контракта и продавца в конфигурации.", "The contract and seller addresses must be configured for this network.")}</p>}
+          <button type="button" className="checkout-button" disabled={!selectedProduct || busy || (!selectedOwnedPurchase && (!paymentAddress || !walletAvailable || !networkEnabled))} onClick={() => {
+            if (selectedOwnedPurchase) {
+              setError(null);
+              setCurrent(selectedOwnedPurchase);
+            } else {
+              void create();
+            }
+          }}>
+            {busy ? <LoaderCircle className="spin" size={18} /> : selectedOwnedPurchase ? <KeyRound size={18} /> : <ChevronRight size={18} />}
+            {selectedOwnedPurchase
+              ? t("Куплено · открыть лицензию", "Owned · open license")
+              : selectedProduct
+                ? t(`Создать счёт на ${formatTokenAmount(selectedAmount, paymentAsset)} ${paymentAsset}`, `Create an invoice for ${formatTokenAmount(selectedAmount, paymentAsset)} ${paymentAsset}`)
+                : t("Выберите продукт", "Choose a product")}
           </button>
         </section>
       ) : (
@@ -319,7 +349,7 @@ export default function PaymentsView({
           </div>
           <div className="purchase-product">
             <span><FileBox size={25} /></span><div><small>{t("Продукт", "Product")}</small><h2>{current.productTitle}</h2></div>
-            <strong>{formatTokenAmount(current.amount)} <small>{current.asset}</small></strong>
+            <strong>{formatTokenAmount(current.amount, current.asset)} <small>{current.asset}</small></strong>
           </div>
           <ol className="payment-steps">
             <li className="done"><span><Check size={14} /></span><div><strong>{t("Счёт создан", "Invoice created")}</strong><small>{t("Цена и продавец зафиксированы", "Price and seller are fixed")}</small></div></li>
@@ -345,7 +375,7 @@ export default function PaymentsView({
           ) : (
             <button type="button" className="checkout-button" disabled={busy || current.status === "expired" || current.status === "failed"} onClick={() => current.submissionRef ? void refreshCurrent() : void pay()}>
               {busy ? <LoaderCircle className="spin" size={18} /> : current.submissionRef ? <RefreshCw size={18} /> : <Wallet size={18} />}
-              {busy ? t("Выполняем…", "Processing…") : current.submissionRef ? t("Проверить транзакцию", "Check transaction") : demo ? t("Сымитировать демо-платёж", "Simulate demo payment") : t(`Оплатить ${formatTokenAmount(current.amount)} ${current.asset}`, `Pay ${formatTokenAmount(current.amount)} ${current.asset}`)}
+              {busy ? t("Выполняем…", "Processing…") : current.submissionRef ? t("Проверить транзакцию", "Check transaction") : demo ? t("Сымитировать демо-платёж", "Simulate demo payment") : t(`Оплатить ${formatTokenAmount(current.amount, current.asset)} ${current.asset}`, `Pay ${formatTokenAmount(current.amount, current.asset)} ${current.asset}`)}
             </button>
           )}
           {(current.status === "confirmed" || current.status === "failed" || current.status === "expired") && (
@@ -367,8 +397,8 @@ export default function PaymentsView({
             <div className="purchase-history-row" key={purchase.id}>
               <button type="button" className="purchase-history-main" onClick={() => setCurrent(purchase)}>
                 <span className={`history-icon status-${purchase.status}`}><CircleDollarSign size={19} /></span>
-                <span><strong>{purchase.productTitle}</strong><small>{purchase.network === "evm" ? "Base · USDC" : "TON · USDT"} · {STATUS_COPY[language][purchase.status]}</small></span>
-                <b>{formatTokenAmount(purchase.amount)} <small>{purchase.asset}</small></b>
+                <span><strong>{purchase.productTitle}</strong><small>{purchase.network === "evm" ? "Base · USDC" : `TON · ${purchase.asset}`} · {STATUS_COPY[language][purchase.status]}</small></span>
+                <b>{formatTokenAmount(purchase.amount, purchase.asset)} <small>{purchase.asset}</small></b>
                 {!explorer && <ChevronRight size={16} />}
               </button>
               {explorer && <a className="purchase-explorer" href={explorer} target="_blank" rel="noreferrer" aria-label={t("Открыть транзакцию в обозревателе", "Open transaction in explorer")}><ExternalLink size={16} /></a>}

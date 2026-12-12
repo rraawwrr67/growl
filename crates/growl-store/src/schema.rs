@@ -30,6 +30,15 @@ CREATE TABLE IF NOT EXISTS chunk_locations (
     PRIMARY KEY (chunk_hash, root_hash)
 );
 
+CREATE INDEX IF NOT EXISTS idx_chunk_locations_hash
+    ON chunk_locations(chunk_hash);
+
+CREATE TABLE IF NOT EXISTS game_installations (
+    root_hash     TEXT PRIMARY KEY REFERENCES files(root_hash) ON DELETE CASCADE,
+    install_path  TEXT NOT NULL,
+    installed_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 -- Stage 2: transfer accounting and test economy.
 
 -- Signed receipts: one per (content, chunk, seeder, downloader) pair.

@@ -1,0 +1,791 @@
+"Asm.fif" include
+// automatically generated from `purchase_manager.fc` incl:`stdlib.fc` 
+PROGRAM{
+  DECLPROC load_data
+  DECLPROC save_data
+  DECLPROC send_message
+  DECLPROC send_jettons
+  DECLPROC send_asset
+  DECLPROC complete_purchase
+  DECLPROC recv_internal
+  112333 DECLMETHOD get_configuration
+  90006 DECLMETHOD get_purchase
+  81309 DECLMETHOD get_product_terms
+  load_data PROCINLINE:<{
+    c4 PUSH
+    CTOS
+    LDREF
+    SWAP
+    CTOS
+    SWAP
+    LDREF
+    SWAP
+    CTOS
+    SWAP
+    LDREF
+    DROP
+    CTOS
+    s0 s2 XCHG
+    LDMSGADDR
+    LDMSGADDR
+    LDMSGADDR
+    DROP
+    s0 s3 XCHG
+    LDMSGADDR
+    LDMSGADDR
+    LDMSGADDR
+    DROP
+    s0 s6 XCHG
+    LDMSGADDR
+    LDDICT
+    LDDICT
+    DROP
+    s6 s8 XCHG
+    s5 s7 XCHG
+    s5 s6 XCHG
+    s4 s5 XCHG
+    s3 s4 XCHG
+  }>
+  save_data PROCINLINE:<{
+    NEWC
+    s0 s9 XCHG2
+    STSLICER
+    s0 s7 XCHG2
+    STSLICER
+    s0 s5 XCHG2
+    STSLICER
+    ENDC
+    NEWC
+    s0 s4 XCHG2
+    STSLICER
+    ROT
+    STSLICER
+    SWAP
+    STSLICER
+    ENDC
+    NEWC
+    s0 s3 XCHG2
+    STSLICER
+    s1 s3 XCHG
+    STDICT
+    s1 s3 XCHG
+    STDICT
+    ENDC
+    SWAP
+    NEWC
+    STREF
+    s1 s2 XCHG
+    STREF
+    STREF
+    ENDC
+    c4 POP
+  }>
+  send_message PROCINLINE:<{
+    1 PUSHINT
+    0 PUSHINT
+    24 PUSHINT
+    NEWC
+    6 STU
+    s0 s5 XCHG2
+    STSLICER
+    s0 s3 XCHG2
+    STGRAMS
+    s1 s3 XCHG
+    107 STU
+    1 STU
+    STREF
+    ENDC
+    0 PUSHINT
+    SENDRAWMSG
+  }>
+  send_jettons PROCINLINE:<{
+    0 PUSHINT
+    260734629 PUSHINT
+    NEWC
+    32 STU
+    s1 s4 XCHG
+    64 STU
+    s0 s4 XCHG2
+    STGRAMS
+    s4 PUSH
+    STSLICER
+    s0 s4 XCHG2
+    STSLICER
+    1 STU
+    s2 PUSH
+    STGRAMS
+    s0 s2 XCHG
+    0 GTINT
+    IF:<{
+      1 PUSHINT
+      ROT
+      1 STU
+      STREF
+    }>ELSE<{
+      DROP
+      0 PUSHINT
+      SWAP
+      1 STU
+    }>
+    50000000 PUSHINT
+    SWAP
+    ENDC
+    send_message INLINECALLDICT
+  }>
+  send_asset PROCINLINE:<{
+    0 PUSHINT
+    NEWC
+    2 STU
+    ENDC
+    CTOS
+    s4 s(-1) PUXC
+    SDEQ
+    IF:<{
+      DROP
+      s2 POP
+      NEWC
+      ENDC
+      s1 s2 XCHG
+      send_message INLINECALLDICT
+    }>ELSE<{
+      0 PUSHINT
+      PUSHNULL
+      send_jettons INLINECALLDICT
+    }>
+  }>
+  complete_purchase PROCINLINE:<{
+    load_data INLINECALLDICT
+    s0 s10 XCHG
+    256 LDU
+    256 LDU
+    LDMSGADDR
+    64 LDU
+    DROP
+    s15 s15 PUSH2
+    0 GTINT
+    402 THROWIFNOT
+    NOW
+    s2 PUSH
+    LEQ
+    410 THROWIFNOT
+    s4 s14 PUSH2
+    8 PUSHPOW2
+    DICTUGETREF
+    NULLSWAPIFNOT
+    NIP
+    0 EQINT
+    409 THROWIFNOT
+    s3 s5 PUSH2
+    8 PUSHPOW2
+    DICTUGETREF
+    NULLSWAPIFNOT
+    404 THROWIFNOT
+    CTOS
+    LDMSGADDR
+    LDGRAMS
+    LDGRAMS
+    1 LDU
+    256 LDU
+    NIP
+    LDREF
+    DROP
+    CTOS
+    64 LDU
+    64 LDU
+    DROP
+    s5 s8 XCPU
+    SDEQ
+    s1 s2 XCHG
+    AND
+    403 THROWIFNOT
+    DUP
+    0 GTINT
+    402 THROWIFNOT
+    s0 17 s() XCHG
+    IF:<{
+      s3 POP
+      s0 18 s() XCHG
+      18 s() PUSH
+      GEQ
+      402 THROWIFNOT
+    }>ELSE<{
+      s0 19 s() XCHG
+      SWAP
+      EQUAL
+      402 THROWIFNOT
+      s1 17 s() XCHG
+    }>
+    17 s() PUSH
+    9000 PUSHINT
+    10000 PUSHINT
+    MULDIV
+    18 s() PUSH
+    OVER
+    SUB
+    NEWC
+    19 s() PUSH
+    STSLICER
+    s6 PUSH
+    STSLICER
+    ENDC
+    1 PUSHINT
+    NOW
+    19 s() PUSH
+    NEWC
+    64 STU
+    s6 s(-1) PUXC
+    64 STU
+    ENDC
+    s0 s3 XCHG
+    NEWC
+    STREF
+    s10 s(-1) PUXC
+    256 STU
+    s1 s3 XCHG
+    STREF
+    SWAP
+    s0 22 s() XCHG
+    STGRAMS
+    s3 PUSH
+    STGRAMS
+    s2 PUSH
+    STGRAMS
+    s0 s5 XCHG2
+    STGRAMS
+    s1 s5 XCHG
+    64 STU
+    s1 s3 XCHG
+    64 STU
+    s1 18 s() XCHG
+    1 STU
+    ENDC
+    s5 s1 PUXC
+    s0 16 s() XCHG
+    8 PUSHPOW2
+    DICTUSETREF
+    s11 PUSH
+    s6 s13 XCHG
+    s5 s10 XCPU
+    s5 s12 XCHG
+    s4 s10 XCPU
+    s0 s4 XCHG
+    s3 s10 XCHG
+    s9 s15 s10 XCHG3
+    save_data INLINECALLDICT
+    s8 PUSH
+    0 GTINT
+    IF:<{
+      s5 s6 s8 PUXC2
+      s12 PUSH
+      send_asset INLINECALLDICT
+    }>ELSE<{
+      s6 POP
+      s7 POP
+    }>
+    1196573953 PUSHINT
+    NEWC
+    32 STU
+    s10 s(-1) PUXC
+    64 STU
+    s5 s(-1) PUXC
+    256 STU
+    s8 PUSH
+    STSLICER
+    s1 s6 XCHG
+    64 STU
+    s1 s8 XCHG
+    64 STU
+    ENDC
+    0 PUSHINT
+    NEWC
+    2 STU
+    ENDC
+    CTOS
+    s3 s(-1) PUXC
+    SDEQ
+    IF:<{
+      s2 POP
+      s3 s4 s4 XCHG3
+      send_message INLINECALLDICT
+    }>ELSE<{
+      s2 s3 XCHG
+      5 1 REVERSE
+      30000000 PUSHINT
+      s9 PUSH
+      s0 s2 XCHG
+      send_jettons INLINECALLDICT
+    }>
+    1196575745 PUSHINT
+    NEWC
+    32 STU
+    s1 s5 XCHG
+    64 STU
+    s1 s4 XCHG
+    256 STU
+    s1 s3 XCHG
+    256 STU
+    ROT
+    STSLICER
+    ENDC
+    30000000 PUSHINT
+    SWAP
+    send_message INLINECALLDICT
+  }>
+  recv_internal PROC:<{
+    s3 POP
+    s2 PUSH
+    SBITS
+    1 EQINT
+    s3 PUSH
+    SREFS
+    1 EQINT
+    AND
+    IF:<{
+      s0 s2 XCHG
+      LDREF
+      DROP
+      CTOS
+      s0 s2 XCHG
+    }>
+    s2 PUSH
+    SEMPTY
+    IFJMP:<{
+      3 BLKDROP
+    }>
+    s0 s2 XCHG
+    32 LDU
+    64 LDU
+    s0 s4 XCHG
+    CTOS
+    4 PUSHINT
+    SDSKIPFIRST
+    LDMSGADDR
+    DROP
+    load_data INLINECALLDICT
+    s11 PUSH
+    1196576513 PUSHINT
+    EQUAL
+    IFJMP:<{
+      s7 POP
+      s9 POP
+      s9 POP
+      s9 POP
+      s5 s4 XCPU
+      SDEQ
+      403 THROWIFNOT
+      s0 s8 XCHG
+      LDMSGADDR
+      DROP
+      s3 s8 XCHG
+      s0 s7 XCHG
+      s0 s3 XCHG
+      s5 s5 XCHG2
+      s6 s1 s6 XCHG3
+      save_data INLINECALLDICT
+    }>
+    s11 PUSH
+    1196576515 PUSHINT
+    EQUAL
+    IFJMP:<{
+      s11 s10 XCHG2
+      6 BLKDROP
+      s6 POP
+      s2 s1 XCPU
+      SDEQ
+      403 THROWIFNOT
+      s0 s5 XCHG
+      LDREF
+      SWAP
+      CTOS
+      SWAP
+      LDREF
+      DROP
+      CTOS
+      SWAP
+      LDMSGADDR
+      LDMSGADDR
+      DROP
+      s0 s2 XCHG
+      LDMSGADDR
+      LDMSGADDR
+      DROP
+      s4 s7 XCHG
+      s4 s6 XCHG
+      s0 s3 s5 XCHG3
+      s1 s4 XCHG
+      save_data INLINECALLDICT
+    }>
+    s11 PUSH
+    1196576771 PUSHINT
+    EQUAL
+    IFJMP:<{
+      s10 POP
+      s10 POP
+      s10 POP
+      s6 s3 XCPU
+      SDEQ
+      403 THROWIFNOT
+      s0 s9 XCHG
+      256 LDU
+      LDMSGADDR
+      LDGRAMS
+      LDGRAMS
+      1 LDU
+      256 LDU
+      LDREF
+      DROP
+      CTOS
+      64 LDU
+      64 LDU
+      DROP
+      OVER
+      0 GTINT
+      402 THROWIFNOT
+      SWAP
+      NEWC
+      64 STU
+      64 STU
+      ENDC
+      NEWC
+      s0 s6 XCHG2
+      STSLICER
+      s0 s4 XCHG2
+      STGRAMS
+      ROT
+      STGRAMS
+      1 STU
+      256 STU
+      STREF
+      ENDC
+      s0 s1 s8 XCHG3
+      8 PUSHPOW2
+      DICTUSETREF
+      s3 s8 XCHG
+      s7 s6 s0 XCHG3
+      s1 s5 XCHG
+      s3 s4 XCHG
+      SWAP
+      save_data INLINECALLDICT
+    }>
+    NIP
+    s4 POP
+    s4 POP
+    s5 POP
+    s7 PUSH
+    1196578049 PUSHINT
+    EQUAL
+    IFJMP:<{
+      s3 s4 XCHG
+      4 BLKDROP
+      s3 POP
+      0 PUSHINT
+      NEWC
+      2 STU
+      ENDC
+      CTOS
+      s1 s3 XCHG
+      SDEQ
+      402 THROWIFNOT
+      s2 PUSH
+      100000000 PUSHINT
+      GREATER
+      402 THROWIFNOT
+      s0 s3 XCHG
+      1 PUSHINT
+      complete_purchase INLINECALLDICT
+    }>
+    s7 PUSH
+    1935855772 PUSHINT
+    EQUAL
+    IFJMP:<{
+      s3 s4 XCHG
+      4 BLKDROP
+      2 3 BLKDROP2
+      SDEQ
+      401 THROWIFNOT
+      SWAP
+      LDGRAMS
+      LDMSGADDR
+      1 LDU
+      SWAP
+      IF:<{
+        LDREF
+        DROP
+        CTOS
+      }>ELSE<{
+      }>
+      0 PUSHINT
+      complete_purchase INLINECALLDICT
+    }>
+    s3 POP
+    s6 PUSH
+    1196573960 PUSHINT
+    EQUAL
+    IFJMP:<{
+      s3 POP
+      s5 POP
+      s2 s4 XCHG2
+      SDEQ
+      403 THROWIFNOT
+      s0 s4 XCHG
+      256 LDU
+      256 LDU
+      64 LDU
+      64 LDU
+      1 LDU
+      LDREF
+      DROP
+      s5 s9 PUXC
+      8 PUSHPOW2
+      DICTUGETREF
+      NULLSWAPIFNOT
+      404 THROWIFNOT
+      CTOS
+      LDREF
+      NIP
+      256 LDU
+      NIP
+      LDREF
+      SWAP
+      CTOS
+      64 LDU
+      64 LDU
+      DROP
+      s0 s2 XCHG
+      LDGRAMS
+      NIP
+      LDGRAMS
+      NIP
+      LDGRAMS
+      NIP
+      LDGRAMS
+      NIP
+      64 LDU
+      NIP
+      64 LDU
+      DROP
+      s5 s2 PUXC
+      EQUAL
+      402 THROWIFNOT
+      s3 PUSH
+      0 GTINT
+      s4 s1 PUSH2
+      LEQ
+      AND
+      402 THROWIFNOT
+      s2 PUSH
+      IF:<{
+        NIP
+        s2 s(-1) PUXC
+        EQUAL
+        402 THROWIFNOT
+      }>ELSE<{
+        DROP
+        NOW
+        SWAP
+        604800 PUSHINT
+        ADD
+        GREATER
+        410 THROWIFNOT
+      }>
+      s7 PUSH
+      20000000 PUSHINT
+      GREATER
+      402 THROWIFNOT
+      1196573960 PUSHINT
+      NEWC
+      32 STU
+      s1 s6 XCHG
+      64 STU
+      s1 s4 XCHG
+      256 STU
+      s1 s2 XCHG
+      256 STU
+      64 STU
+      64 STU
+      1 STU
+      s1 s3 XCHG
+      STREF
+      ENDC
+      SWAP
+      10000000 PUSHINT
+      SUB
+      SWAP
+      send_message INLINECALLDICT
+    }>
+    NIP
+    s6 POP
+    s4 PUSH
+    1196573961 PUSHINT
+    EQUAL
+    IFJMP:<{
+      NIP
+      s3 POP
+      s0 s4 XCHG
+      256 LDU
+      DROP
+      s0 s3 PUXC
+      8 PUSHPOW2
+      DICTUGETREF
+      NULLSWAPIFNOT
+      404 THROWIFNOT
+      CTOS
+      LDREF
+      SWAP
+      CTOS
+      LDMSGADDR
+      LDMSGADDR
+      DROP
+      s0 s2 XCHG
+      256 LDU
+      NIP
+      LDREF
+      NIP
+      LDGRAMS
+      NIP
+      LDGRAMS
+      NIP
+      LDGRAMS
+      NIP
+      LDGRAMS
+      NIP
+      64 LDU
+      NIP
+      64 LDU
+      DROP
+      NOW
+      SWAP
+      604800 PUSHINT
+      ADD
+      GREATER
+      410 THROWIFNOT
+      s5 s(-1) PUXC
+      SDEQ
+      s5 s5 XCHG2
+      SDEQ
+      s1 s4 XCHG
+      OR
+      403 THROWIFNOT
+      1196573961 PUSHINT
+      NEWC
+      32 STU
+      s1 s3 XCHG
+      64 STU
+      256 STU
+      ENDC
+      50000000 PUSHINT
+      SWAP
+      send_message INLINECALLDICT
+    }>
+    DROP
+    s0 s3 XCHG
+    1196573697 PUSHINT
+    EQUAL
+    IFJMP:<{
+      s0 s4 XCHG
+      256 LDU
+      LDMSGADDR
+      256 LDU
+      DROP
+      s2 s5 PUXC
+      8 PUSHPOW2
+      DICTUGETREF
+      NULLSWAPIFNOT
+      404 THROWIFNOT
+      CTOS
+      LDREF
+      SWAP
+      CTOS
+      LDMSGADDR
+      LDMSGADDR
+      DROP
+      s0 s2 XCHG
+      256 LDU
+      NIP
+      LDREF
+      NIP
+      LDGRAMS
+      NIP
+      LDGRAMS
+      NIP
+      LDGRAMS
+      NIP
+      LDGRAMS
+      NIP
+      64 LDU
+      NIP
+      64 LDU
+      DROP
+      NOW
+      SWAP
+      604800 PUSHINT
+      ADD
+      LEQ
+      410 THROWIFNOT
+      0 PUSHINT
+      NEWC
+      2 STU
+      ENDC
+      CTOS
+      s3 s(-1) PUXC
+      SDEQ
+      s8 s1 PUSH2
+      SDEQ
+      s9 s3 PUXC
+      SDEQ
+      s1 s3 XCHG
+      OR
+      s0 s2 XCHG
+      0 EQINT
+      s8 s3 XCPU
+      SDEQ
+      s1 s8 XCHG
+      AND
+      OR
+      403 THROWIFNOT
+      NEWC
+      SWAP
+      STSLICER
+      s0 s5 XCHG2
+      STSLICER
+      s1 s3 XCHG
+      256 STU
+      ENDC
+      1196573698 PUSHINT
+      NEWC
+      32 STU
+      s1 s3 XCHG
+      64 STU
+      s1 s3 XCHG
+      256 STU
+      STREF
+      ENDC
+      50000000 PUSHINT
+      SWAP
+      send_message INLINECALLDICT
+    }>
+    5 BLKDROP
+    400 THROW
+  }>
+  get_configuration PROC:<{
+    load_data INLINECALLDICT
+    2DROP
+  }>
+  get_purchase PROC:<{
+    load_data INLINECALLDICT
+    8 1 BLKDROP2
+    8 PUSHPOW2
+    DICTUGETREF
+    NULLSWAPIFNOT
+    404 THROWIFNOT
+  }>
+  get_product_terms PROC:<{
+    load_data INLINECALLDICT
+    s1 s8 XCHG
+    8 BLKDROP
+    8 PUSHPOW2
+    DICTUGETREF
+    NULLSWAPIFNOT
+    404 THROWIFNOT
+  }>
+}END>c

@@ -1,0 +1,12 @@
+{
+  "network": "testnet",
+  "productId": "da3d76daa39a893679700fff2e5625fac39829ca7f85157830429d1cf301b9a5",
+  "rootHash": "da3d76daa39a893679700fff2e5625fac39829ca7f85157830429d1cf301b9a5",
+  "priceAtomic": "1000000000",
+  "receiptMarkerMicros": "1",
+  "metadata": "da3d76daa39a893679700fff2e5625fac39829ca7f85157830429d1cf301b9a5",
+  "author": "EQDwfnws5Hqft0-MAzqIuooXsUwYyqDpVbrKjJuPv2Wsicmw",
+  "registry": "EQCwUw33aeHFfNTffO30Xe5nkir-wbo2b_HrMWwT3w6274Ar",
+  "explorer": "https://testnet.tonviewer.com/EQCwUw33aeHFfNTffO30Xe5nkir-wbo2b_HrMWwT3w6274Ar",
+  "registeredAt": "2026-12-03T03:36:53.475Z"
+}

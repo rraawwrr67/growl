@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import { TonConnectUI } from "@tonconnect/ui";
+import { TonConnect, TonConnectUI } from "@tonconnect/ui";
+import type { IStorage } from "@tonconnect/ui";
 import { createWalletClient, custom } from "viem";
 import type { EIP1193Provider } from "viem";
 import { arbitrum, base, bsc, mainnet, optimism, polygon } from "viem/chains";
@@ -37,6 +38,7 @@ interface AuthChallenge {
   id: string;
   message: string | null;
   payload: string | null;
+  domain: string;
 }
 
 interface TonProof {
@@ -46,16 +48,44 @@ interface TonProof {
   signature: string;
 }
 
-const APP_URL = (import.meta.env.VITE_APP_URL?.trim() || "https://growl.app").replace(/\/+$/, "");
+const APP_URL = (import.meta.env.VITE_APP_URL?.trim()
+  || "https://rraawwrr67.github.io/growl-ton-assets").replace(/\/+$/, "");
 const TON_MANIFEST_URL = import.meta.env.VITE_TON_MANIFEST_URL?.trim()
-  || `${APP_URL}/tonconnect-manifest.json`;
+  || `${APP_URL}/public/tonconnect-manifest.json`;
 const CHAINS = [mainnet, polygon, bsc, base, arbitrum, optimism];
+const TON_AUTH_TIMEOUT_MS = 10 * 60 * 1000;
+const LEGACY_TON_CONNECTION_KEY = "ton-connect-storage_bridge-connection";
+
+class MemoryStorage implements IStorage {
+  private readonly values = new Map<string, string>();
+
+  setItem(key: string, value: string): Promise<void> {
+    this.values.set(key, value);
+    return Promise.resolve();
+  }
+
+  getItem(key: string): Promise<string | null> {
+    return Promise.resolve(this.values.get(key) ?? null);
+  }
+
+  removeItem(key: string): Promise<void> {
+    this.values.delete(key);
+    return Promise.resolve();
+  }
+}
 
 export type AuthStage = "connecting" | "browser" | "signing" | "verifying";
 type AuthProgress = (stage: AuthStage) => void;
 
 let activeEvmWallet: EvmWallet | null = null;
 let tonUi: TonConnectUI | null = null;
+let restoredAuth: Promise<AuthOutcome | null> | null = null;
+let unsubscribeTonDisconnect = () => {};
+const tonDisconnectListeners = new Set<() => void>();
+
+function cacheAuthOutcome(outcome: AuthOutcome | null) {
+  restoredAuth = Promise.resolve(outcome);
+}
 
 function ensureDesktop() {
   if (!("__TAURI_INTERNALS__" in window)) {
@@ -85,7 +115,9 @@ export async function connectEvm(
     // The local Rust bridge opens the real browser; only a SIWE signature comes
     // back to Growl, never a key, seed phrase, or wallet session credential.
     onProgress?.("browser");
-    return invoke<AuthOutcome>("connect_evm_browser", { token: token ?? null });
+    const outcome = await invoke<AuthOutcome>("connect_evm_browser", { token: token ?? null });
+    cacheAuthOutcome(outcome);
+    return outcome;
   }
   const connected = await connectEvmWallet(wallet);
   const { address, chainId, provider } = connected;
@@ -109,11 +141,11 @@ export async function connectEvm(
     token: token ?? null,
   });
   activeEvmWallet = wallet;
+  cacheAuthOutcome(outcome);
   return outcome;
 }
 
-export async function getTonUi(): Promise<TonConnectUI> {
-  if (tonUi) return tonUi;
+function tonManifestUrl(): string {
   let manifestUrl: URL;
   try {
     manifestUrl = new URL(TON_MANIFEST_URL);
@@ -123,16 +155,103 @@ export async function getTonUi(): Promise<TonConnectUI> {
   if (manifestUrl.protocol !== "https:") {
     throw new Error("TON Connect требует публичный HTTPS-адрес tonconnect-manifest.json.");
   }
-  tonUi = new TonConnectUI({ manifestUrl: manifestUrl.toString() });
+  return manifestUrl.toString();
+}
+
+function createTonUi(restoreConnection: boolean): TonConnectUI {
+  if (typeof localStorage !== "undefined") {
+    localStorage.removeItem(LEGACY_TON_CONNECTION_KEY);
+  }
+  const connector = new TonConnect({
+    manifestUrl: tonManifestUrl(),
+    storage: new MemoryStorage(),
+    disableAutoPauseConnection: true,
+    walletsListCacheTTLMs: 5 * 60 * 1000,
+  });
+  return new TonConnectUI({ connector, restoreConnection });
+}
+
+export async function getTonUi(): Promise<TonConnectUI> {
+  if (tonUi) return tonUi;
+  tonUi = createTonUi(true);
   await tonUi.connectionRestored;
   return tonUi;
 }
 
-export async function connectTon(token?: string, onProgress?: AuthProgress): Promise<AuthOutcome> {
+function removeTonWidgetRoot() {
+  if (typeof document !== "undefined") {
+    document.getElementById("tc-widget-root")?.remove();
+  }
+}
+
+export function subscribeTonDisconnect(listener: () => void): () => void {
+  tonDisconnectListeners.add(listener);
+  return () => tonDisconnectListeners.delete(listener);
+}
+
+function watchTonDisconnect(ui: TonConnectUI, outcome: AuthOutcome) {
+  unsubscribeTonDisconnect();
+  let handled = false;
+  unsubscribeTonDisconnect = ui.onStatusChange((wallet) => {
+    if (wallet || handled || tonUi !== ui) return;
+    handled = true;
+    cacheAuthOutcome(null);
+    for (const listener of tonDisconnectListeners) listener();
+    void invoke<void>("logout", { token: outcome.token }).catch(() => undefined);
+  });
+}
+
+async function discardTonUi() {
+  unsubscribeTonDisconnect();
+  unsubscribeTonDisconnect = () => {};
+  const previous = tonUi;
+  tonUi = null;
+  try {
+    if (previous?.connected) {
+      await previous.disconnect();
+    } else {
+      previous?.connector.pauseConnection();
+    }
+  } finally {
+    removeTonWidgetRoot();
+  }
+}
+
+async function createAuthTonUi(): Promise<TonConnectUI> {
+  // Reusing TonConnectUI after disconnect can leave its remote provider alive
+  // while suppressing subsequent status events. A fresh auth UI also avoids
+  // waiting up to 12 seconds to restore an abandoned QR connection. Payments
+  // still use getTonUi(), which retains the current in-memory connection.
+  await discardTonUi();
+  tonUi = createTonUi(false);
+  await tonUi.connectionRestored;
+  return tonUi;
+}
+
+let tonAuthenticationActive = false;
+
+export async function connectTon(
+  token?: string,
+  onProgress?: AuthProgress,
+): Promise<AuthOutcome> {
   ensureDesktop();
+  if (tonAuthenticationActive) {
+    throw new Error("Подключение TON уже выполняется. Завершите или отмените текущую попытку.");
+  }
+  tonAuthenticationActive = true;
+  try {
+    return await connectTonAttempt(token, onProgress);
+  } finally {
+    tonAuthenticationActive = false;
+  }
+}
+
+async function connectTonAttempt(
+  token?: string,
+  onProgress?: AuthProgress,
+): Promise<AuthOutcome> {
   onProgress?.("connecting");
-  const ui = await getTonUi();
-  if (ui.connected) await ui.disconnect();
+  const ui = await createAuthTonUi();
   const challenge = await invoke<AuthChallenge>("create_ton_challenge");
   if (!challenge.payload) throw new Error("Backend не создал TON Proof payload.");
   ui.setConnectRequestParameters({
@@ -146,7 +265,9 @@ export async function connectTon(token?: string, onProgress?: AuthProgress): Pro
     let unsubscribeStatus = () => {};
     let unsubscribeModal = () => {};
     let unsubscribeSingleWalletModal = () => {};
+    let timeout: ReturnType<typeof setTimeout> | undefined;
     const cleanup = () => {
+      if (timeout) clearTimeout(timeout);
       unsubscribeStatus();
       unsubscribeModal();
       unsubscribeSingleWalletModal();
@@ -156,16 +277,23 @@ export async function connectTon(token?: string, onProgress?: AuthProgress): Pro
       if (settled) return;
       settled = true;
       cleanup();
+      if (ui.connected) void ui.disconnect().catch(() => undefined);
       reject(error instanceof Error ? error : new Error(String(error)));
     };
     const succeed = (outcome: AuthOutcome) => {
       if (settled) return;
       settled = true;
       cleanup();
+      cacheAuthOutcome(outcome);
+      watchTonDisconnect(ui, outcome);
       resolve(outcome);
     };
     const cancelled = (state: { status: string; closeReason?: string | null }) => {
-      if (state.status === "closed" && state.closeReason === "action-cancelled") {
+      // The current TON Connect UI reports `action-cancelled` even when the
+      // single-wallet QR modal closes after a successful connection. The
+      // connector is already connected before that close event is delivered.
+      if (state.status === "closed" && state.closeReason === "action-cancelled"
+        && !authenticating && !ui.connected) {
         fail(new Error("Подключение TON отменено."));
       }
     };
@@ -186,33 +314,60 @@ export async function connectTon(token?: string, onProgress?: AuthProgress): Pro
           throw new Error("Кошелёк не предоставил публичный ключ для сверки с StateInit.");
         }
         const proof: TonProof = reply.proof;
-        const outcome = await invoke<AuthOutcome>("verify_ton", {
-          challengeId: challenge.id,
-          account: {
-            address: wallet.account.address,
-            chain: wallet.account.chain,
-            publicKey: wallet.account.publicKey,
-            walletStateInit: wallet.account.walletStateInit,
-          },
-          proof,
-          token: token ?? null,
-        });
+        let outcome: AuthOutcome;
+        try {
+          outcome = await invoke<AuthOutcome>("verify_ton", {
+            challengeId: challenge.id,
+            account: {
+              address: wallet.account.address,
+              chain: wallet.account.chain,
+              publicKey: wallet.account.publicKey,
+              walletStateInit: wallet.account.walletStateInit,
+            },
+            proof,
+            token: token ?? null,
+          });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          if (!message.includes("invalid TON proof")) throw error;
+          // Diagnose the untrusted envelope without exposing the payload,
+          // signature, public key, or StateInit in logs and error messages.
+          const domainMatches = proof.domain.value === challenge.domain
+            && proof.domain.lengthBytes === new TextEncoder().encode(proof.domain.value).length;
+          const payloadMatches = proof.payload === challenge.payload;
+          const timestampDelta = Math.floor(Date.now() / 1000) - Number(proof.timestamp);
+          throw new Error(
+            `invalid TON proof (domain=${domainMatches ? "ok" : "mismatch"}; `
+            + `payload=${payloadMatches ? "ok" : "mismatch"}; `
+            + `timestampDelta=${Number.isFinite(timestampDelta) ? timestampDelta : "invalid"}s; `
+            + `signatureChars=${proof.signature.length})`,
+          );
+        }
         succeed(outcome);
       })().catch(fail);
     }, fail);
     unsubscribeModal = ui.onModalStateChange(cancelled);
     unsubscribeSingleWalletModal = ui.onSingleWalletModalStateChange(cancelled);
+    timeout = setTimeout(() => {
+      fail(new Error("Время ожидания подключения TON истекло. Повторите попытку."));
+      ui.closeModal();
+      ui.closeSingleWalletModal();
+    }, TON_AUTH_TIMEOUT_MS);
     void ui.openModal().catch(fail);
   });
 }
 
 export function restoreAuth(): Promise<AuthOutcome | null> {
   ensureDesktop();
-  return invoke<AuthOutcome | null>("resume_stored_session");
+  if (!restoredAuth) {
+    restoredAuth = invoke<AuthOutcome | null>("resume_memory_session");
+  }
+  return restoredAuth;
 }
 
 export async function logoutAuth(token: string): Promise<void> {
   ensureDesktop();
   await invoke<void>("logout", { token });
-  if (tonUi?.connected) await tonUi.disconnect();
+  cacheAuthOutcome(null);
+  await discardTonUi();
 }

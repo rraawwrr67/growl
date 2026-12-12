@@ -159,6 +159,12 @@ pub struct Purchase {
     pub license: Option<License>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TonAsset {
+    Jetton,
+    NativeTon,
+}
+
 #[derive(Debug, Clone)]
 pub struct PaymentConfig {
     pub evm_rpc_url: String,
@@ -169,6 +175,8 @@ pub struct PaymentConfig {
     pub ton_api_key: Option<String>,
     pub ton_payment_contract: Option<String>,
     pub ton_usdt_master: String,
+    pub ton_chain_id: i64,
+    pub ton_asset: TonAsset,
     pub evm_seller_address: Option<String>,
     pub ton_seller_address: Option<String>,
     pub product_price_usd_micros: u64,
@@ -186,6 +194,8 @@ impl Default for PaymentConfig {
             ton_api_key: None,
             ton_payment_contract: None,
             ton_usdt_master: TON_USDT_MASTER.to_owned(),
+            ton_chain_id: TON_MAINNET_CHAIN_ID,
+            ton_asset: TonAsset::Jetton,
             evm_seller_address: None,
             ton_seller_address: None,
             product_price_usd_micros: 4_990_000,
@@ -204,6 +214,22 @@ impl PaymentConfig {
         if let Some(value) = env("GROWL_TON_API_KEY") { config.ton_api_key = Some(value); }
         if let Some(value) = env("GROWL_TON_PAYMENT_CONTRACT") { config.ton_payment_contract = Some(value); }
         if let Some(value) = env("GROWL_TON_USDT_MASTER") { config.ton_usdt_master = value; }
+        if let Some(value) = env("GROWL_TON_CHAIN_ID") {
+            let chain_id = value.parse::<i64>().map_err(|_| {
+                PaymentError::InvalidRequest("GROWL_TON_CHAIN_ID must be -239 (mainnet) or -3 (testnet)".to_owned())
+            })?;
+            if !matches!(chain_id, TON_MAINNET_CHAIN_ID | -3) {
+                return Err(PaymentError::InvalidRequest("GROWL_TON_CHAIN_ID must be -239 (mainnet) or -3 (testnet)".to_owned()));
+            }
+            config.ton_chain_id = chain_id;
+        }
+        if let Some(value) = env("GROWL_TON_ASSET") {
+            config.ton_asset = match value.to_ascii_uppercase().as_str() {
+                "USDT" | "USDTT" | "JETTON" => TonAsset::Jetton,
+                "TON" | "NANOTON" => TonAsset::NativeTon,
+                _ => return Err(PaymentError::InvalidRequest("GROWL_TON_ASSET must be TON or USDT/USDTT".to_owned())),
+            };
+        }
         if let Some(value) = env("GROWL_EVM_SELLER_ADDRESS") { config.evm_seller_address = Some(value); }
         if let Some(value) = env("GROWL_TON_SELLER_ADDRESS") { config.ton_seller_address = Some(value); }
         if let Some(value) = env("GROWL_PRODUCT_PRICE_USD") {
@@ -214,7 +240,27 @@ impl PaymentConfig {
                 PaymentError::InvalidRequest("GROWL_EVM_CONFIRMATIONS must be a positive integer".to_owned())
             })?.max(1);
         }
+        if config.ton_chain_id == -3
+            && config.ton_api_url.starts_with("https://toncenter.com/")
+        {
+            config.ton_api_url = "https://testnet.toncenter.com/api/v2".to_owned();
+        }
+        let known_mainnet_rpc = config.ton_api_url.starts_with("https://toncenter.com/");
+        let known_testnet_rpc = config.ton_api_url.starts_with("https://testnet.toncenter.com/");
+        if (config.ton_chain_id == -3 && known_mainnet_rpc)
+            || (config.ton_chain_id == TON_MAINNET_CHAIN_ID && known_testnet_rpc)
+        {
+            return Err(PaymentError::InvalidRequest("TON RPC and chain ID belong to different networks".to_owned()));
+        }
         Ok(config)
+    }
+
+    pub fn ton_amount(&self, price_usd_micros: u64) -> Result<u64, PaymentError> {
+        match self.ton_asset {
+            TonAsset::Jetton => Ok(price_usd_micros),
+            TonAsset::NativeTon => price_usd_micros.checked_mul(1000)
+                .ok_or_else(|| PaymentError::InvalidRequest("TON amount overflows u64".to_owned())),
+        }
     }
 
     pub fn contract(&self, network: PaymentNetwork) -> Result<String, PaymentError> {

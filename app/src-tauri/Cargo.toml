@@ -20,13 +20,15 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 axum = "0.8"
+base64 = "0.22"
 rand = "0.8"
+zip = { version = "4", default-features = false, features = ["deflate"] }
 growl-core = { path = "../../crates/growl-core" }
 growl-auth = { path = "../../crates/growl-auth" }
 growl-payments = { path = "../../crates/growl-payments" }
 growl-store = { path = "../../crates/growl-store" }
 growl-p2p = { path = "../../crates/growl-p2p" }
-keyring = "2.3"
+hex = "0.4"
 tokio = { version = "1", features = ["macros", "net", "sync", "time"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

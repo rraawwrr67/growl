@@ -1,0 +1,992 @@
+"Asm.fif" include
+// automatically generated from `distribution_escrow.fc` incl:`stdlib.fc` 
+PROGRAM{
+  DECLPROC load_data
+  DECLPROC save_data
+  DECLPROC send_message
+  DECLPROC send_asset
+  DECLPROC parse_budget
+  DECLPROC build_budget
+  DECLPROC payout_query
+  DECLPROC payout_value
+  DECLPROC on_bounce
+  DECLPROC recv_internal
+  112333 DECLMETHOD get_configuration
+  109190 DECLMETHOD get_budget
+  129603 DECLMETHOD available_budget
+  81645 DECLMETHOD get_payout
+  load_data PROCINLINE:<{
+    c4 PUSH
+    CTOS
+    LDREF
+    SWAP
+    CTOS
+    SWAP
+    LDREF
+    SWAP
+    CTOS
+    s0 s2 XCHG
+    LDMSGADDR
+    LDMSGADDR
+    DROP
+    s0 s3 XCHG
+    LDMSGADDR
+    LDMSGADDR
+    DROP
+    s0 s3 XCHG
+    LDDICT
+    LDDICT
+    DROP
+    s3 s5 XCHG
+    s3 s4 XCHG
+    s2 s3 XCHG
+  }>
+  save_data PROCINLINE:<{
+    NEWC
+    s0 s6 XCHG2
+    STSLICER
+    s0 s4 XCHG2
+    STSLICER
+    ENDC
+    NEWC
+    s0 s3 XCHG2
+    STSLICER
+    SWAP
+    STSLICER
+    ENDC
+    SWAP
+    NEWC
+    STREF
+    STREF
+    STDICT
+    STDICT
+    ENDC
+    c4 POP
+  }>
+  send_message PROCINLINE:<{
+    1 PUSHINT
+    0 PUSHINT
+    24 PUSHINT
+    NEWC
+    6 STU
+    s0 s5 XCHG2
+    STSLICER
+    s0 s3 XCHG2
+    STGRAMS
+    s1 s3 XCHG
+    107 STU
+    1 STU
+    STREF
+    ENDC
+    0 PUSHINT
+    SENDRAWMSG
+  }>
+  send_asset PROCINLINE:<{
+    0 PUSHINT
+    NEWC
+    2 STU
+    ENDC
+    CTOS
+    s4 s(-1) PUXC
+    SDEQ
+    IF:<{
+      s3 POP
+      1196573963 PUSHINT
+      0 PUSHINT
+      DUP
+      24 PUSHINT
+      NEWC
+      6 STU
+      s0 s5 XCHG2
+      STSLICER
+      s0 s3 XCHG2
+      STGRAMS
+      s1 s3 XCHG
+      107 STU
+      1 STU
+      32 STU
+      64 STU
+      ENDC
+      0 PUSHINT
+      SENDRAWMSG
+    }>ELSE<{
+      0 PUSHINT
+      DUP
+      260734629 PUSHINT
+      NEWC
+      32 STU
+      s1 s3 XCHG
+      64 STU
+      s0 s3 XCHG2
+      STGRAMS
+      s3 PUSH
+      STSLICER
+      s0 s3 XCHG2
+      STSLICER
+      s1 s2 XCHG
+      1 STU
+      OVER
+      STGRAMS
+      1 STU
+      ENDC
+      50000000 PUSHINT
+      SWAP
+      send_message INLINECALLDICT
+    }>
+  }>
+  parse_budget PROCINLINE:<{
+    CTOS
+    LDREF
+    SWAP
+    CTOS
+    LDMSGADDR
+    DROP
+    SWAP
+    LDGRAMS
+    64 LDU
+    LDGRAMS
+    LDGRAMS
+    1 LDU
+    2 LDU
+    256 LDU
+    64 LDU
+    64 LDU
+    64 LDU
+    DROP
+  }>
+  build_budget PROCINLINE:<{
+    NEWC
+    s0 s11 XCHG2
+    STSLICER
+    ENDC
+    NEWC
+    STREF
+    s0 s9 XCHG2
+    STGRAMS
+    s1 s7 XCHG
+    64 STU
+    s0 s5 XCHG2
+    STGRAMS
+    s0 s3 XCHG2
+    STGRAMS
+    1 STU
+    2 STU
+    256 STU
+    64 STU
+    64 STU
+    64 STU
+    ENDC
+  }>
+  payout_query PROCINLINE:<{
+    s0 s2 XCHG
+    NEWC
+    256 STU
+    SWAP
+    STSLICER
+    32 STU
+    ENDC
+    CTOS
+    HASHSU
+    64 MODPOW2#
+  }>
+  payout_value PROCINLINE:<{
+    s0 s4 XCHG
+    NEWC
+    256 STU
+    s0 s3 XCHG2
+    STSLICER
+    64 STU
+    SWAP
+    STGRAMS
+    1 STU
+    ENDC
+  }>
+  on_bounce PROC:<{
+    32 LDU
+    NIP
+    1 LDU
+    SWAP
+    IF:<{
+      LDREF
+      DROP
+      CTOS
+    }>
+    32 LDU
+    OVER
+    1196573963 PUSHINT
+    EQUAL
+    s0 s2 XCHG
+    260734629 PUSHINT
+    EQUAL
+    s1 s2 XCHG
+    OR
+    IF:<{
+      64 LDU
+      DROP
+      load_data INLINECALLDICT
+      s6 s0 PUSH2
+      64 PUSHINT
+      DICTUGET
+      NULLSWAPIFNOT
+      IF:<{
+        256 LDU
+        LDMSGADDR
+        64 LDU
+        LDGRAMS
+        1 LDU
+        DROP
+        0 EQINT
+        IF:<{
+          1 PUSHINT
+          s4 PUSH
+          NEWC
+          256 STU
+          s0 s4 XCHG2
+          STSLICER
+          s1 s2 XCHG
+          64 STU
+          OVER
+          STGRAMS
+          s1 s2 XCHG
+          1 STU
+          s0 s9 s3 XCHG3
+          64 PUSHINT
+          DICTUSETB
+          s1 s2 PUSH2
+          8 PUSHPOW2
+          DICTUGETREF
+          NULLSWAPIFNOT
+          IF:<{
+            parse_budget INLINECALLDICT
+            s0 18 s() XCHG
+            s1 s7 XCHG
+            SUB
+            s9 s10 XCHG
+            s8 s9 XCHG
+            s0 s7 XCHG
+            s0 s8 XCHG
+            s5 s6 XCHG
+            s4 s5 XCHG
+            s3 s4 XCHG
+            s0 17 s() XCHG
+            s1 s3 s0 XCHG3
+            build_budget INLINECALLDICT
+            s0 s2 XCHG
+            8 PUSHPOW2
+            DICTUSETREF
+          }>ELSE<{
+            DROP
+            s7 POP
+            DROP
+          }>
+          5 ROLL
+          save_data INLINECALLDICT
+        }>ELSE<{
+          11 BLKDROP
+        }>
+      }>ELSE<{
+        8 BLKDROP
+      }>
+    }>ELSE<{
+      DROP
+    }>
+  }>
+  recv_internal PROC:<{
+    s3 POP
+    DUP
+    CTOS
+    4 LDU
+    DROP
+    1 PUSHINT
+    AND
+    IFJMP:<{
+      2DROP
+      on_bounce CALLDICT
+    }>
+    s2 PUSH
+    SBITS
+    1 EQINT
+    s3 PUSH
+    SREFS
+    1 EQINT
+    AND
+    IF:<{
+      s0 s2 XCHG
+      LDREF
+      DROP
+      CTOS
+      s0 s2 XCHG
+    }>
+    s2 PUSH
+    SEMPTY
+    IFJMP:<{
+      3 BLKDROP
+    }>
+    s0 s2 XCHG
+    32 LDU
+    64 LDU
+    s0 s4 XCHG
+    CTOS
+    4 PUSHINT
+    SDSKIPFIRST
+    LDMSGADDR
+    DROP
+    load_data INLINECALLDICT
+    s8 PUSH
+    1196573952 PUSHINT
+    EQUAL
+    IFJMP:<{
+      s7 s8 XCHG2
+      5 BLKDROP
+      s4 POP
+      s3 PUSH
+      SDEQ
+      403 THROWIFNOT
+      s0 s3 XCHG
+      LDMSGADDR
+      LDMSGADDR
+      LDMSGADDR
+      DROP
+      s4 s5 XCHG
+      2 3 BLKSWAP
+      save_data INLINECALLDICT
+    }>
+    s8 PUSH
+    1196573953 PUSHINT
+    EQUAL
+    s9 PUSH
+    1935855772 PUSHINT
+    EQUAL
+    OR
+    IFJMP:<{
+      s7 POP
+      s0 s7 XCHG
+      1196573953 PUSHINT
+      EQUAL
+      IF:<{
+        s4 s1 XCPU
+        SDEQ
+        403 THROWIFNOT
+        s0 s7 XCHG
+        256 LDU
+        LDMSGADDR
+        64 LDU
+        64 LDU
+        DROP
+      }>ELSE<{
+        s7 POP
+        s3 s1 XCPU
+        SDEQ
+        401 THROWIFNOT
+        s0 s6 XCHG
+        LDGRAMS
+        LDMSGADDR
+        NIP
+        1 LDU
+        SWAP
+        IF:<{
+          LDREF
+          DROP
+          CTOS
+        }>ELSE<{
+        }>
+        32 LDU
+        SWAP
+        1196573953 PUSHINT
+        EQUAL
+        400 THROWIFNOT
+        64 LDU
+        NIP
+        256 LDU
+        LDMSGADDR
+        64 LDU
+        64 LDU
+        DROP
+        s6 s10 XCHG
+        s4 s9 XCHG
+        s4 s6 XCHG
+      }>
+      s9 PUSH
+      0 GTINT
+      s2 PUSH
+      0 GTINT
+      AND
+      402 THROWIFNOT
+      s3 s8 PUSH2
+      8 PUSHPOW2
+      DICTUGETREF
+      NULLSWAPIFNOT
+      NIP
+      0 EQINT
+      409 THROWIFNOT
+      0 PUSHINT
+      s0 s0 s0 PUSH3
+      s0 s0 s0 PUSH3
+      s9 s10 XCHG
+      s9 16 s() XCHG
+      s6 s8 XCHG
+      s5 s7 XCHG
+      s4 s6 XCHG
+      s3 s5 XCHG
+      s4 s3 s0 XCHG3
+      build_budget INLINECALLDICT
+      s0 s6 s5 XCHG3
+      8 PUSHPOW2
+      DICTUSETREF
+      s3 s5 XCHG
+      ROT
+      save_data INLINECALLDICT
+    }>
+    s8 PUSH
+    1196573962 PUSHINT
+    EQUAL
+    IFJMP:<{
+      s6 POP
+      s6 POP
+      s6 POP
+      s6 POP
+      s0 s6 XCHG
+      64 LDU
+      DROP
+      s0 s2 PUSH2
+      64 PUSHINT
+      DICTUGET
+      NULLSWAPIFNOT
+      404 THROWIFNOT
+      256 LDU
+      LDMSGADDR
+      64 LDU
+      LDGRAMS
+      1 LDU
+      DROP
+      1 EQINT
+      402 THROWIFNOT
+      s3 s7 PUSH2
+      8 PUSHPOW2
+      DICTUGETREF
+      NULLSWAPIFNOT
+      404 THROWIFNOT
+      parse_budget INLINECALLDICT
+      s4 PUSH
+      1 EQINT
+      402 THROWIFNOT
+      s7 s11 PUSH2
+      ADD
+      s7 PUSH
+      ADD
+      s10 PUSH
+      LEQ
+      402 THROWIFNOT
+      s14 s13 PUSH2
+      NOW
+      payout_query INLINECALLDICT
+      WHILE:<{
+        DUP
+        17 s() PUSH
+        EQUAL
+      }>DO<{
+        INC
+      }>
+      16 s() POP
+      0 PUSHINT
+      s15 PUSH
+      NEWC
+      256 STU
+      s15 PUSH
+      STSLICER
+      s1 s14 XCHG
+      64 STU
+      s12 PUSH
+      STGRAMS
+      s1 s13 XCHG
+      1 STU
+      s15 s1 PUXC
+      s0 18 s() XCHG
+      64 PUSHINT
+      DICTUSETB
+      s6 s10 XCPU
+      ADD
+      s9 s10 XCHG
+      s8 s9 XCHG
+      s0 s7 XCHG
+      s0 s8 XCHG
+      s5 s6 XCHG
+      s4 s5 XCHG
+      s3 s4 XCHG
+      s1 s3 s0 XCHG3
+      s1 16 s() XCHG
+      s0 s11 XCHG
+      build_budget INLINECALLDICT
+      s0 s3 s7 XCHG3
+      8 PUSHPOW2
+      DICTUSETREF
+      s8 PUSH
+      s0 s4 XCHG
+      s0 s5 XCHG
+      s3 s8 XCHG
+      s2 s7 XCHG
+      save_data INLINECALLDICT
+      s0 s2 XCHG
+      send_asset INLINECALLDICT
+    }>
+    s0 s10 XCHG
+    256 LDU
+    s1 s2 PUSH2
+    8 PUSHPOW2
+    DICTUGETREF
+    NULLSWAPIFNOT
+    404 THROWIFNOT
+    parse_budget INLINECALLDICT
+    20 s() PUSH
+    1196573957 PUSHINT
+    EQUAL
+    IFJMP:<{
+      s11 POP
+      18 s() POP
+      18 s() POP
+      18 s() POP
+      s14 s10 XCPU
+      SDEQ
+      403 THROWIFNOT
+      0 EQINT
+      s13 PUSH
+      0 EQINT
+      AND
+      409 THROWIFNOT
+      5 5 BLKSWAP
+      1 PUSHINT
+      s0 s5 XCHG
+      s4 s13 XCHG
+      s3 16 s() XCHG
+      s15 s14 s14 XCHG3
+      build_budget INLINECALLDICT
+      s0 s5 s6 XCHG3
+      8 PUSHPOW2
+      DICTUSETREF
+      5 ROLL
+      save_data INLINECALLDICT
+    }>
+    20 s() PUSH
+    1196573960 PUSHINT
+    EQUAL
+    IFJMP:<{
+      s3 POP
+      s7 POP
+      18 s() POP
+      s15 s12 XCPU
+      SDEQ
+      403 THROWIFNOT
+      0 EQINT
+      409 THROWIFNOT
+      DUP
+      0 EQINT
+      423 THROWIFNOT
+      s0 s6 XCHG
+      256 LDU
+      64 LDU
+      64 LDU
+      1 LDU
+      LDREF
+      DROP
+      s4 PUSH
+      0 NEQINT
+      s3 PUSH
+      0 GTINT
+      AND
+      s3 PUSH
+      21 s() PUSH
+      LEQ
+      AND
+      s4 s8 XCPU
+      EQUAL
+      s1 s4 XCHG
+      AND
+      402 THROWIFNOT
+      DUP
+      IF:<{
+        16 s() POP
+        DUP
+        18 s() PUSH
+        EQUAL
+        402 THROWIFNOT
+      }>ELSE<{
+        NOW
+        SWAP
+        s0 17 s() XCHG
+        GREATER
+        410 THROWIFNOT
+      }>
+      s0 s15 XCHG
+      IF:<{
+        s5 PUSH
+      }>ELSE<{
+        s5 s14 PUSH2
+        18 s() PUSH
+        MULDIV
+      }>
+      0 PUSHINT
+      DUP
+      1 PUSHINT
+      s4 PUSH
+      WHILE:<{
+        s3 PUSH
+        16 LESSINT
+        ROT
+        AND
+      }>DO<{
+        DUP
+        8 PUSHPOW2
+        DICTUREMMIN
+        NULLSWAPIFNOT2
+        DUP
+        IF:<{
+          s4 POP
+          SWAP
+          LDMSGADDR
+          64 LDU
+          DROP
+          DUP
+          0 GTINT
+          s2 PUSH
+          HASHSU
+          s1 s4 XCHG
+          EQUAL
+          s1 s3 XCHG
+          AND
+          402 THROWIFNOT
+          0 PUSHINT
+          NEWC
+          2 STU
+          ENDC
+          CTOS
+          s1 s(-1) PUXC
+          SDEQ
+          0 EQINT
+          s1 s14 XCPU
+          SDEQ
+          0 EQINT
+          AND
+          403 THROWIFNOT
+          s5 s(-1) PUXC
+          21 s() PUSH
+          MULDIV
+          DUP
+          0 GTINT
+          402 THROWIFNOT
+          s1 s3 XCHG
+          ADD
+          s0 s3 XCHG
+          INC
+          3 -ROLL
+        }>ELSE<{
+          3 1 BLKDROP2
+        }>
+        SWAP
+      }>
+      8 PUSHPOW2
+      DICTUMIN
+      NULLSWAPIFNOT2
+      2 1 BLKDROP2
+      0 EQINT
+      s2 PUSH
+      0 GTINT
+      AND
+      402 THROWIFNOT
+      s0 s2 PUSH2
+      LEQ
+      402 THROWIFNOT
+      s8 s6 PUSH2
+      SUB
+      s6 PUSH
+      SUB
+      OVER
+      SUB
+      DUP
+      -1 GTINT
+      402 THROWIFNOT
+      s0 s2 XCHG
+      50000000 PUSHINT
+      MUL
+      50000000 PUSHINT
+      ADD
+      s1 21 s() XCHG
+      GEQ
+      402 THROWIFNOT
+      DUP
+      1000000 PUSHINT
+      GREATER
+      IF:<{
+      }>ELSE<{
+        DROP
+        0 PUSHINT
+      }>
+      1 PUSHINT
+      17 s() PUSH
+      s0 21 s() XCHG
+      s1 s7 XCHG
+      ADD
+      s5 s1 XCPU
+      ADD
+      s9 PUSH
+      s0 s9 XCHG
+      s0 s8 XCHG
+      s7 21 s() XCHG
+      s1 s5 XCHG
+      s4 s11 XCHG
+      s3 21 s() XCHG
+      s1 s2 XCHG
+      s1 20 s() XCHG
+      NOW
+      build_budget INLINECALLDICT
+      s0 s3 s4 XCPUXC
+      8 PUSHPOW2
+      DICTUSETREF
+      s7 s6 s5 PUSH3
+      s7 s3 s15 PUSH3
+      save_data INLINECALLDICT
+      0 PUSHINT
+      1 PUSHINT
+      WHILE:<{
+      }>DO<{
+        s2 PUSH
+        8 PUSHPOW2
+        DICTUREMMIN
+        NULLSWAPIFNOT2
+        NIP
+        DUP
+        IF:<{
+          s5 POP
+          LDMSGADDR
+          64 LDU
+          DROP
+          s15 s0 s12 PUSH3
+          MULDIV
+          s7 s2 s4 PUSH3
+          payout_query INLINECALLDICT
+          DUP
+          19 s() PUSH
+          64 PUSHINT
+          DICTUGET
+          NULLSWAPIFNOT
+          NIP
+          WHILE:<{
+          }>DO<{
+            INC
+            DUP
+            19 s() PUSH
+            64 PUSHINT
+            DICTUGET
+            NULLSWAPIFNOT
+            NIP
+          }>
+          0 PUSHINT
+          s9 PUSH
+          NEWC
+          256 STU
+          s5 PUSH
+          STSLICER
+          s1 s4 XCHG
+          64 STU
+          s2 PUSH
+          STGRAMS
+          s1 s3 XCHG
+          1 STU
+          s2 s1 PUXC
+          s0 19 s() XCHG
+          64 PUSHINT
+          DICTUSETB
+          s11 PUSH
+          s3 s1 s3 XCHG3
+          s1 18 s() XCHG
+          send_asset INLINECALLDICT
+          SWAP
+          INC
+          s0 s3 XCHG2
+        }>ELSE<{
+          2 1 BLKDROP2
+        }>
+      }>
+      s1 s3 XCHG
+      3 BLKDROP
+      s6 POP
+      s8 POP
+      s2 PUSH
+      s0 s4 XCHG
+      s1 s5 s5 XCHG3
+      s0 s3 XCHG
+      s0 s9 XCHG
+      save_data INLINECALLDICT
+      OVER
+      0 GTINT
+      IF:<{
+        send_asset INLINECALLDICT
+      }>ELSE<{
+        4 BLKDROP
+      }>
+    }>
+    21 s() POP
+    19 s() PUSH
+    1196573961 PUSHINT
+    EQUAL
+    IFJMP:<{
+      s4 POP
+      s9 POP
+      17 s() POP
+      17 s() POP
+      s13 s10 XCPU
+      SDEQ
+      403 THROWIFNOT
+      s0 s15 XCHG
+      0 EQINT
+      409 THROWIFNOT
+      s2 s0 PUSH2
+      SUB
+      s15 PUSH
+      SUB
+      s15 s15 XCPU
+      ADD
+      2 PUSHINT
+      NOW
+      0 PUSHINT
+      s7 PUSH
+      s0 s10 XCHG
+      s7 s9 XCHG
+      s6 s8 XCHG
+      s5 s7 XCHG
+      s4 s6 XCHG
+      s1 s5 XCHG
+      s3 s4 XCHG
+      s3 18 s() XCHG
+      s0 16 s() XCHG
+      ROT
+      build_budget INLINECALLDICT
+      s0 s6 s6 XCHG3
+      8 PUSHPOW2
+      DICTUSETREF
+      s2 PUSH
+      s0 s4 XCHG
+      s5 s1 s5 XCHG3
+      s0 s3 XCHG
+      s0 s9 XCHG
+      save_data INLINECALLDICT
+      s2 PUSH
+      0 GTINT
+      IF:<{
+        s1 s2 XCHG
+        send_asset INLINECALLDICT
+      }>ELSE<{
+        4 BLKDROP
+      }>
+    }>
+    s9 POP
+    s0 18 s() XCHG
+    1196573958 PUSHINT
+    EQUAL
+    IFJMP:<{
+      s15 s11 XCPU
+      SDEQ
+      403 THROWIFNOT
+      DUP
+      0 EQINT
+      s1 s2 XCHG
+      AND
+      409 THROWIFNOT
+      s0 s6 XCHG
+      LDMSGADDR
+      NIP
+      LDMSGADDR
+      1 LDU
+      DROP
+      0 PUSHINT
+      SWAP
+      IF:<{
+        DROP
+        s6 POP
+        s15 POP
+        s2 s0 PUSH2
+        SUB
+        s15 PUSH
+        SUB
+        s15 s15 XCPU
+        ADD
+        2 PUSHINT
+        NOW
+        s0 17 s() XCHG
+        s1 s7 XCHG
+      }>
+      0 PUSHINT
+      s2 PUSH
+      s0 s10 XCHG
+      s7 s9 XCHG
+      s6 s8 XCHG
+      s5 s7 XCHG
+      s4 s6 XCHG
+      s1 s5 XCHG
+      s1 s4 XCHG
+      s3 16 s() XCHG
+      s2 18 s() XCHG
+      s0 19 s() XCHG
+      build_budget INLINECALLDICT
+      s0 s9 s9 XCHG3
+      8 PUSHPOW2
+      DICTUSETREF
+      s2 PUSH
+      s0 s4 XCHG
+      s3 s1 s5 XCHG3
+      s8 s1 s9 XCHG3
+      save_data INLINECALLDICT
+      OVER
+      0 GTINT
+      IF:<{
+        s2 s3 XCHG
+        send_asset INLINECALLDICT
+      }>ELSE<{
+        4 BLKDROP
+      }>
+    }>
+    15 BLKDROP
+    5 BLKDROP
+    400 THROW
+  }>
+  get_configuration PROC:<{
+    load_data INLINECALLDICT
+    2DROP
+  }>
+  get_budget PROC:<{
+    load_data INLINECALLDICT
+    s1 s5 XCHG
+    5 BLKDROP
+    8 PUSHPOW2
+    DICTUGETREF
+    NULLSWAPIFNOT
+    404 THROWIFNOT
+  }>
+  available_budget PROC:<{
+    load_data INLINECALLDICT
+    s1 s5 XCHG
+    5 BLKDROP
+    8 PUSHPOW2
+    DICTUGETREF
+    NULLSWAPIFNOT
+    404 THROWIFNOT
+    parse_budget INLINECALLDICT
+    6 BLKDROP
+    s4 POP
+    NIP
+    SUB
+    SWAP
+    SUB
+  }>
+  get_payout PROC:<{
+    load_data INLINECALLDICT
+    5 1 BLKDROP2
+    64 PUSHINT
+    DICTUGET
+    NULLSWAPIFNOT
+    404 THROWIFNOT
+    NEWC
+    SWAP
+    STSLICER
+    ENDC
+  }>
+}END>c

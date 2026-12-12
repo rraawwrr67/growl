@@ -6,6 +6,8 @@ const mocks = vi.hoisted(() => ({
   createWalletClient: vi.fn(),
   signMessage: vi.fn(),
   constructTonUi: vi.fn(),
+  constructTonConnector: vi.fn(),
+  getTonWallets: vi.fn(),
 }));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: mocks.invoke }));
@@ -17,11 +19,15 @@ vi.mock("viem", async (importOriginal) => {
     createWalletClient: mocks.createWalletClient,
   };
 });
-vi.mock("@tonconnect/ui", () => ({ TonConnectUI: mocks.constructTonUi }));
+vi.mock("@tonconnect/ui", () => ({
+  TonConnect: mocks.constructTonConnector,
+  TonConnectUI: Object.assign(mocks.constructTonUi, { getWallets: mocks.getTonWallets }),
+}));
 
 type ModalHandler = (state: { status: string; closeReason: string | null }) => void;
 type StatusHandler = (wallet: unknown) => void;
 
+let tonConnector: ReturnType<typeof makeTonConnector>;
 let tonUi: ReturnType<typeof makeTonUi>;
 let statusHandler: StatusHandler | undefined;
 let statusErrorHandler: ((error: unknown) => void) | undefined;
@@ -35,12 +41,17 @@ const outcome: AuthOutcome = {
   profile: { id: "profile", createdAtMs: 1_000, wallets: [], settings: {} },
 };
 
+function makeTonConnector() {
+  return { connect: vi.fn(), pauseConnection: vi.fn() };
+}
+
 function makeTonUi() {
   return {
     connected: false,
     connectionRestored: Promise.resolve(),
     account: null,
     disconnect: vi.fn(async () => {}),
+    connector: tonConnector,
     setConnectRequestParameters: vi.fn(),
     onStatusChange: vi.fn((status: StatusHandler, errors: (error: unknown) => void) => {
       statusHandler = status;
@@ -56,6 +67,8 @@ function makeTonUi() {
       return vi.fn();
     }),
     openModal: vi.fn(async () => {}),
+    closeModal: vi.fn(),
+    closeSingleWalletModal: vi.fn(),
   };
 }
 
@@ -90,16 +103,23 @@ beforeEach(() => {
   mocks.createWalletClient.mockReset();
   mocks.signMessage.mockReset();
   mocks.constructTonUi.mockReset();
+  mocks.constructTonConnector.mockReset();
+  mocks.getTonWallets.mockReset();
+  mocks.getTonWallets.mockResolvedValue([]);
   const windowTarget = new EventTarget() as EventTarget & { __TAURI_INTERNALS__: object };
   windowTarget.__TAURI_INTERNALS__ = {};
   vi.stubGlobal("window", windowTarget);
-  vi.stubEnv("VITE_APP_URL", "https://growl.app");
+  vi.stubEnv("VITE_APP_URL", "https://rraawwrr67.github.io/growl-ton-assets");
   vi.stubEnv("VITE_TON_MANIFEST_URL", "");
   statusHandler = undefined;
   statusErrorHandler = undefined;
   modalHandler = undefined;
   singleWalletModalHandler = undefined;
+  tonConnector = makeTonConnector();
   tonUi = makeTonUi();
+  mocks.constructTonConnector.mockImplementation(function MockTonConnect() {
+    return tonConnector;
+  });
   mocks.constructTonUi.mockImplementation(function MockTonConnectUI() {
     return tonUi;
   });
@@ -211,9 +231,10 @@ describe("EVM authentication", () => {
   it("uses the local system-browser bridge without any project ID when no provider exists", async () => {
     mocks.invoke.mockResolvedValue(outcome);
     const stages: AuthStage[] = [];
-    const { connectEvm } = await import("./walletAuth");
+    const { connectEvm, restoreAuth } = await import("./walletAuth");
 
     await expect(connectEvm(undefined, (stage) => stages.push(stage))).resolves.toBe(outcome);
+    await expect(restoreAuth()).resolves.toBe(outcome);
 
     expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("connect_evm_browser", { token: null });
     expect(mocks.signMessage).not.toHaveBeenCalled();
@@ -222,63 +243,131 @@ describe("EVM authentication", () => {
 });
 
 describe("TON authentication", () => {
-  async function startTonConnection() {
+  const account = {
+    address: `0:${"11".repeat(32)}`,
+    chain: "-239",
+    publicKey: "22".repeat(32),
+    walletStateInit: "state-init-boc",
+  };
+  const proof = {
+    timestamp: 1_700_000_000,
+    domain: { lengthBytes: 9, value: "growl.app" },
+    payload: "single-use-payload",
+    signature: "c2lnbmF0dXJl",
+  };
+
+  async function startTonConnection(withExistingConnection = false) {
     mocks.invoke.mockImplementation(async (command: string) => {
       if (command === "create_ton_challenge") {
-        return { id: "ton-challenge", message: null, payload: "single-use-payload" };
+        return {
+          id: "ton-challenge",
+          message: null,
+          payload: "single-use-payload",
+          domain: "growl.app",
+        };
       }
       if (command === "verify_ton") return outcome;
       throw new Error(`Unexpected command: ${command}`);
     });
-    const { connectTon } = await import("./walletAuth");
+    const previousOpenCalls = tonUi.openModal.mock.calls.length;
+    const { connectTon, getTonUi } = await import("./walletAuth");
+    if (withExistingConnection) {
+      tonUi.connected = true;
+      await getTonUi();
+    }
     const promise = connectTon();
     await vi.waitFor(() => {
       expect(statusHandler).toBeDefined();
       expect(modalHandler).toBeDefined();
       expect(singleWalletModalHandler).toBeDefined();
+      expect(tonUi.openModal.mock.calls.length).toBeGreaterThan(previousOpenCalls);
     });
     return { promise };
   }
 
-  it("uses the canonical HTTPS manifest and verifies the returned TON Proof locally", async () => {
+  it("rejects parallel attempts and cleans up before a retry", async () => {
+    const first = await startTonConnection();
+    const { connectTon } = await import("./walletAuth");
+    await expect(connectTon()).rejects.toThrow("уже выполняется");
+    expect(mocks.invoke).toHaveBeenCalledTimes(1);
+
+    modalHandler?.({ status: "closed", closeReason: "action-cancelled" });
+    await expect(first.promise).rejects.toThrow("Подключение TON отменено");
+
+    const retry = await startTonConnection();
+    modalHandler?.({ status: "closed", closeReason: "action-cancelled" });
+    await expect(retry.promise).rejects.toThrow("Подключение TON отменено");
+    expect(tonUi.openModal).toHaveBeenCalledTimes(2);
+    expect(mocks.invoke).toHaveBeenCalledTimes(2);
+  });
+
+  it("always opens the QR/deep-link modal and verifies the returned TON Proof locally", async () => {
     const { promise } = await startTonConnection();
-    const proof = {
-      timestamp: 1_700_000_000,
-      domain: { lengthBytes: 9, value: "growl.app" },
-      payload: "single-use-payload",
-      signature: "c2lnbmF0dXJl",
-    };
-    statusHandler?.({
-      account: {
-        address: `0:${"11".repeat(32)}`,
-        chain: "-239",
-        publicKey: "22".repeat(32),
-        walletStateInit: "state-init-boc",
-      },
-      connectItems: { tonProof: { name: "ton_proof", proof } },
-    });
+    statusHandler?.({ account, connectItems: { tonProof: { name: "ton_proof", proof } } });
 
     await expect(promise).resolves.toBe(outcome);
+    expect(mocks.constructTonConnector).toHaveBeenCalledWith({
+      manifestUrl: "https://rraawwrr67.github.io/growl-ton-assets/public/tonconnect-manifest.json",
+      storage: expect.any(Object),
+      disableAutoPauseConnection: true,
+      walletsListCacheTTLMs: 300_000,
+    });
+    const connectorOptions = mocks.constructTonConnector.mock.calls[0][0];
+    expect(connectorOptions.walletsListSource).toBeUndefined();
+    await connectorOptions.storage.setItem("session", "secret");
+    await expect(connectorOptions.storage.getItem("session")).resolves.toBe("secret");
+    await connectorOptions.storage.removeItem("session");
+    await expect(connectorOptions.storage.getItem("session")).resolves.toBeNull();
     expect(mocks.constructTonUi).toHaveBeenCalledWith({
-      manifestUrl: "https://growl.app/tonconnect-manifest.json",
+      connector: tonConnector,
+      restoreConnection: false,
     });
     expect(tonUi.openModal).toHaveBeenCalledOnce();
+    expect(tonUi.connector.connect).not.toHaveBeenCalled();
+    expect(mocks.getTonWallets).not.toHaveBeenCalled();
+    expect(mocks.invoke).not.toHaveBeenCalledWith("connect_ton_browser", expect.anything());
     expect(tonUi.setConnectRequestParameters).toHaveBeenCalledWith({
       state: "ready",
       value: { tonProof: "single-use-payload" },
     });
     expect(mocks.invoke).toHaveBeenCalledWith("verify_ton", {
       challengeId: "ton-challenge",
-      account: {
-        address: `0:${"11".repeat(32)}`,
-        chain: "-239",
-        publicKey: "22".repeat(32),
-        walletStateInit: "state-init-boc",
-      },
+      account,
       proof,
       token: null,
     });
     expect(tonUi.setConnectRequestParameters).toHaveBeenLastCalledWith(undefined);
+  });
+
+  it("revokes the in-memory session when the wallet disconnects after login", async () => {
+    const { promise } = await startTonConnection();
+    const { subscribeTonDisconnect } = await import("./walletAuth");
+    const disconnected = vi.fn();
+    const unsubscribe = subscribeTonDisconnect(disconnected);
+    statusHandler?.({ account, connectItems: { tonProof: { name: "ton_proof", proof } } });
+    await expect(promise).resolves.toBe(outcome);
+
+    statusHandler?.(null);
+
+    expect(disconnected).toHaveBeenCalledOnce();
+    await vi.waitFor(() => {
+      expect(mocks.invoke).toHaveBeenCalledWith("logout", { token: "session-token" });
+    });
+    unsubscribe();
+  });
+
+  it("creates a fresh auth provider after an existing TON connection", async () => {
+    const { promise } = await startTonConnection(true);
+
+    expect(tonUi.disconnect).toHaveBeenCalledOnce();
+    expect(mocks.constructTonUi).toHaveBeenCalledTimes(2);
+    expect(mocks.constructTonUi).toHaveBeenLastCalledWith({
+      connector: tonConnector,
+      restoreConnection: false,
+    });
+
+    statusHandler?.({ account, connectItems: { tonProof: { name: "ton_proof", proof } } });
+    await expect(promise).resolves.toBe(outcome);
   });
 
   it("finishes waiting when the wallets modal is cancelled", async () => {
@@ -298,6 +387,39 @@ describe("TON authentication", () => {
     expect(mocks.invoke).toHaveBeenCalledTimes(1);
   });
 
+  it("does not confuse the SDK's successful QR close with user cancellation", async () => {
+    const { promise } = await startTonConnection();
+    tonUi.connected = true;
+    singleWalletModalHandler?.({ status: "closed", closeReason: "action-cancelled" });
+    statusHandler?.({ account, connectItems: { tonProof: { name: "ton_proof", proof } } });
+
+    await expect(promise).resolves.toBe(outcome);
+    expect(mocks.invoke).toHaveBeenCalledWith("verify_ton", {
+      challengeId: "ton-challenge",
+      account,
+      proof,
+      token: null,
+    });
+  });
+
+  it("reports safe TON Proof envelope diagnostics without exposing secrets", async () => {
+    const { promise } = await startTonConnection();
+    mocks.invoke.mockRejectedValueOnce(new Error("invalid TON proof"));
+    tonUi.connected = true;
+    statusHandler?.({
+      account,
+      connectItems: {
+        tonProof: { name: "ton_proof", proof: { ...proof, payload: "stale-payload" } },
+      },
+    });
+
+    await expect(promise).rejects.toThrow(
+      /^invalid TON proof \(domain=ok; payload=mismatch; timestampDelta=.*s; signatureChars=12\)$/,
+    );
+    expect(mocks.invoke).toHaveBeenCalledTimes(2);
+    expect(tonUi.disconnect).toHaveBeenCalledOnce();
+  });
+
   it("surfaces wallet connection errors", async () => {
     const { promise } = await startTonConnection();
     statusErrorHandler?.(new Error("User rejects connection"));
@@ -309,12 +431,7 @@ describe("TON authentication", () => {
   it("does not accept a wallet connection with a rejected TON Proof item", async () => {
     const { promise } = await startTonConnection();
     statusHandler?.({
-      account: {
-        address: `0:${"11".repeat(32)}`,
-        chain: "-239",
-        publicKey: "22".repeat(32),
-        walletStateInit: "state-init-boc",
-      },
+      account,
       connectItems: {
         tonProof: { name: "ton_proof", error: { code: 400, message: "TON Proof was declined" } },
       },
@@ -328,23 +445,40 @@ describe("TON authentication", () => {
 
 
 describe("local desktop session", () => {
-  it("restores the token from the backend credential store without WebView storage", async () => {
+  it("restores only the active backend memory session without WebView storage", async () => {
     mocks.invoke.mockResolvedValue(outcome);
     const { restoreAuth } = await import("./walletAuth");
 
     await expect(restoreAuth()).resolves.toBe(outcome);
-    expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("resume_stored_session");
+    expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("resume_memory_session");
   });
 
-  it("revokes the backend session and disconnects TON on logout", async () => {
+  it("deduplicates restoration across StrictMode and repeated components", async () => {
+    mocks.invoke.mockResolvedValue(outcome);
+    const { restoreAuth } = await import("./walletAuth");
+
+    const first = restoreAuth();
+    const second = restoreAuth();
+
+    expect(second).toBe(first);
+    await expect(Promise.all([first, second])).resolves.toEqual([outcome, outcome]);
+    expect(mocks.invoke).toHaveBeenCalledExactlyOnceWith("resume_memory_session");
+  });
+
+  it("revokes the backend session, clears cached restoration and disconnects TON on logout", async () => {
     tonUi.connected = true;
-    mocks.invoke.mockResolvedValue(undefined);
-    const { getTonUi, logoutAuth } = await import("./walletAuth");
+    mocks.invoke.mockImplementation(async (command: string) => (
+      command === "resume_memory_session" ? outcome : undefined
+    ));
+    const { getTonUi, restoreAuth, logoutAuth } = await import("./walletAuth");
     await getTonUi();
+    await expect(restoreAuth()).resolves.toBe(outcome);
 
     await logoutAuth("session-token");
 
+    await expect(restoreAuth()).resolves.toBeNull();
     expect(mocks.invoke).toHaveBeenCalledWith("logout", { token: "session-token" });
+    expect(mocks.invoke.mock.calls.filter(([command]) => command === "resume_memory_session")).toHaveLength(1);
     expect(tonUi.disconnect).toHaveBeenCalledOnce();
   });
 });

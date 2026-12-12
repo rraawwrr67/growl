@@ -1,0 +1,224 @@
+"Asm.fif" include
+// automatically generated from `license_manager.fc` incl:`stdlib.fc` 
+PROGRAM{
+  DECLPROC load_data
+  DECLPROC save_data
+  DECLPROC recv_internal
+  112333 DECLMETHOD get_configuration
+  93846 DECLMETHOD get_license
+  72924 DECLMETHOD verify_license
+  load_data PROCINLINE:<{
+    c4 PUSH
+    CTOS
+    LDMSGADDR
+    LDMSGADDR
+    LDMSGADDR
+    LDDICT
+    DROP
+  }>
+  save_data PROCINLINE:<{
+    NEWC
+    s0 s4 XCHG2
+    STSLICER
+    ROT
+    STSLICER
+    SWAP
+    STSLICER
+    STDICT
+    ENDC
+    c4 POP
+  }>
+  recv_internal PROC:<{
+    2 2 BLKDROP2
+    DUP
+    SBITS
+    1 EQINT
+    OVER
+    SREFS
+    1 EQINT
+    AND
+    IF:<{
+      LDREF
+      DROP
+      CTOS
+    }>
+    DUP
+    SEMPTY
+    IFJMP:<{
+      2DROP
+    }>
+    32 LDU
+    64 LDU
+    NIP
+    s0 s2 XCHG
+    CTOS
+    4 PUSHINT
+    SDSKIPFIRST
+    LDMSGADDR
+    DROP
+    load_data INLINECALLDICT
+    s5 PUSH
+    1196575749 PUSHINT
+    EQUAL
+    IFJMP:<{
+      s5 POP
+      2DROP
+      TUCK
+      SDEQ
+      403 THROWIFNOT
+      s0 s2 XCHG
+      LDMSGADDR
+      LDMSGADDR
+      DROP
+      ROT
+      save_data INLINECALLDICT
+    }>
+    s0 s6 XCHG
+    256 LDU
+    s1 s7 PUSH2
+    8 PUSHPOW2
+    DICTUGETREF
+    NULLSWAPIFNOT
+    s8 PUSH
+    1196575745 PUSHINT
+    EQUAL
+    IFJMP:<{
+      NIP
+      s7 POP
+      s5 s3 XCPU
+      SDEQ
+      403 THROWIFNOT
+      s0 s5 XCHG
+      0 EQINT
+      409 THROWIFNOT
+      s0 s3 XCHG
+      256 LDU
+      LDMSGADDR
+      DROP
+      1 PUSHINT
+      NOW
+      NEWC
+      s0 s3 XCHG2
+      STSLICER
+      s1 s3 XCHG
+      256 STU
+      64 STU
+      2 STU
+      ENDC
+      s0 s4 s5 XCHG3
+      8 PUSHPOW2
+      DICTUSETREF
+      save_data INLINECALLDICT
+    }>
+    s2 POP
+    s6 s3 XCPU
+    SDEQ
+    403 THROWIFNOT
+    404 THROWIFNOT
+    s0 s4 XCHG
+    CTOS
+    LDMSGADDR
+    256 LDU
+    64 LDU
+    2 LDU
+    DROP
+    0 PUSHINT
+    s9 PUSH
+    1196575746 PUSHINT
+    EQUAL
+    IF:<{
+      DROP
+      s8 POP
+      s0 s7 XCHG
+      1 EQINT
+      409 THROWIFNOT
+      2 PUSHINT
+    }>ELSE<{
+      s9 PUSH
+      1196575747 PUSHINT
+      EQUAL
+      IF:<{
+        DROP
+        s8 POP
+        s0 s7 XCHG
+        2 EQINT
+        409 THROWIFNOT
+        1 PUSHINT
+      }>ELSE<{
+        s0 s9 XCHG
+        1196575748 PUSHINT
+        EQUAL
+        IF:<{
+          s8 POP
+          s7 PUSH
+          1 EQINT
+          s0 s8 XCHG
+          2 EQINT
+          s1 s8 XCHG
+          OR
+          409 THROWIFNOT
+          3 PUSHINT
+        }>ELSE<{
+          DROP
+          400 THROW
+          s0 s7 XCHG
+        }>
+      }>
+    }>
+    NEWC
+    s0 s3 XCHG2
+    STSLICER
+    256 STU
+    s1 s6 XCHG
+    64 STU
+    s1 s5 XCHG
+    2 STU
+    ENDC
+    s0 s3 s5 XCHG3
+    8 PUSHPOW2
+    DICTUSETREF
+    s1 s2 XCHG
+    save_data INLINECALLDICT
+  }>
+  get_configuration PROC:<{
+    load_data INLINECALLDICT
+    DROP
+  }>
+  get_license PROC:<{
+    load_data INLINECALLDICT
+    3 1 BLKDROP2
+    8 PUSHPOW2
+    DICTUGETREF
+    NULLSWAPIFNOT
+    404 THROWIFNOT
+  }>
+  verify_license PROC:<{
+    load_data INLINECALLDICT
+    3 1 BLKDROP2
+    s1 s3 XCHG
+    8 PUSHPOW2
+    DICTUGETREF
+    NULLSWAPIFNOT
+    0 EQINT
+    IFJMP:<{
+      3 BLKDROP
+      0 PUSHINT
+    }>
+    CTOS
+    LDMSGADDR
+    256 LDU
+    64 LDU
+    NIP
+    2 LDU
+    DROP
+    s2 s3 XCHG2
+    SDEQ
+    s0 s3 XCHG
+    EQUAL
+    s1 s2 XCHG
+    AND
+    SWAP
+    1 EQINT
+    AND
+  }>
+}END>c

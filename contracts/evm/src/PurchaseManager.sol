@@ -2,13 +2,13 @@
 pragma solidity ^0.8.28;
 
 import {ContentRegistry} from "./ContentRegistry.sol";
-import {DistributionEscrow} from "./DistributionEscrow.sol";
+import {DistributionEscrow, SeederShare} from "./DistributionEscrow.sol";
 import {IERC20} from "./IERC20.sol";
 import {LicenseManager} from "./LicenseManager.sol";
 
-/// @notice Creates purchases, enforces the 90/10 split and accepts verified P2P receipts.
+/// @notice Creates purchases and authorizes one reviewed aggregate settlement per purchase.
 contract PurchaseManager {
-    enum State { None, Paid }
+    enum State { None, Paid, Settled, Cancelled }
 
     struct Purchase {
         address buyer;
@@ -16,20 +16,16 @@ contract PurchaseManager {
         uint256 amount;
         uint256 authorShare;
         uint256 distributionBudget;
-        uint256 rewardPerChunk;
+        uint64 contentSize;
+        uint64 contentVersion;
         uint64 expiresAt;
         uint64 paidAt;
         State state;
     }
 
-    struct TransferItem {
-        bytes32 purchaseId;
-        address seeder;
-        bytes32[] chunkHashes;
-    }
-
     uint16 public constant AUTHOR_BPS = 9_000;
     uint16 public constant BPS = 10_000;
+    uint64 public constant DOWNLOAD_WINDOW = 7 days;
 
     IERC20 public immutable usdc;
     ContentRegistry public immutable registry;
@@ -40,7 +36,6 @@ contract PurchaseManager {
     mapping(bytes32 => Purchase) private purchases;
     uint256 private locked;
 
-    /// @dev Kept byte-for-byte compatible with the existing Rust receipt verifier.
     event PurchasePaid(
         bytes32 indexed purchaseId,
         bytes32 indexed productId,
@@ -49,12 +44,14 @@ contract PurchaseManager {
         uint256 amount,
         uint64 expiresAt
     );
-    event PurchaseSplit(
+    event PurchaseSplit(bytes32 indexed purchaseId, uint256 authorShare, uint256 distributionBudget);
+    event SettlementSubmitted(
         bytes32 indexed purchaseId,
-        uint256 authorShare,
-        uint256 distributionBudget
+        bytes32 indexed reportRoot,
+        uint64 confirmedBytes,
+        uint256 recipients
     );
-    event TransferSubmitted(bytes32 indexed purchaseId, address indexed seeder, uint256 chunkCount);
+    event PurchaseCancelled(bytes32 indexed purchaseId, uint256 refunded);
 
     error ZeroAddress();
     error ZeroAmount();
@@ -67,6 +64,8 @@ contract PurchaseManager {
     error NotTransferVerifier();
     error ReentrantCall();
     error TransferFailed();
+    error DownloadStillActive();
+    error Unauthorized();
 
     constructor(
         address usdcAddress,
@@ -105,7 +104,6 @@ contract PurchaseManager {
         if (amount == 0) revert ZeroAmount();
         if (block.timestamp > expiresAt) revert QuoteExpired();
         if (purchases[purchaseId].state != State.None) revert PurchaseAlreadyExists();
-
         ContentRegistry.Product memory product = registry.getProduct(productId);
         if (product.author == address(0) || !product.active) revert ProductNotActive();
         if (product.author != seller) revert SellerMismatch();
@@ -119,48 +117,65 @@ contract PurchaseManager {
             amount: amount,
             authorShare: authorShare,
             distributionBudget: distributionBudget,
-            rewardPerChunk: product.rewardPerChunk,
+            contentSize: product.contentSize,
+            contentVersion: product.contentVersion,
             expiresAt: expiresAt,
             paidAt: uint64(block.timestamp),
             state: State.Paid
         });
-
         licenseManager.issue(purchaseId, productId, msg.sender);
         if (authorShare != 0) _transferFrom(msg.sender, seller, authorShare);
         _transferFrom(msg.sender, address(distributionEscrow), distributionBudget);
-        distributionEscrow.fund(purchaseId, distributionBudget, product.rewardPerChunk);
-
+        distributionEscrow.fund(purchaseId, distributionBudget, msg.sender, product.contentSize);
         emit PurchasePaid(purchaseId, productId, msg.sender, seller, amount, expiresAt);
         emit PurchaseSplit(purchaseId, authorShare, distributionBudget);
     }
 
-    /// @notice The verifier attests that signed P2P receipts and chunk hashes are valid.
-    function confirmTransfer(
+    /// @dev The verifier reviewed all off-chain signatures, proofs and fraud signals.
+    /// The escrow recomputes amounts from byte shares; client-supplied amounts are absent.
+    function settlePurchase(
         bytes32 purchaseId,
-        address seeder,
-        bytes32[] calldata chunkHashes
-    ) external {
+        bytes32 reportRoot,
+        uint64 contentVersion,
+        uint64 confirmedBytes,
+        bool completed,
+        SeederShare[] calldata shares
+    ) external nonReentrant {
         if (msg.sender != transferVerifier) revert NotTransferVerifier();
-        _confirmTransfer(purchaseId, seeder, chunkHashes);
-    }
-
-    /// @notice Submit a periodic batch spanning multiple purchases and seeders.
-    function confirmTransfersBatch(TransferItem[] calldata transfers) external {
-        if (msg.sender != transferVerifier) revert NotTransferVerifier();
-        for (uint256 i; i < transfers.length; ++i) {
-            _confirmTransfer(transfers[i].purchaseId, transfers[i].seeder, transfers[i].chunkHashes);
+        Purchase storage purchase = purchases[purchaseId];
+        if (purchase.state != State.Paid) revert PurchaseNotPaid();
+        if (reportRoot == bytes32(0) || confirmedBytes == 0 || confirmedBytes > purchase.contentSize) {
+            revert ZeroAmount();
         }
+        if (contentVersion != purchase.contentVersion) revert PriceMismatch();
+        if (completed) {
+            if (confirmedBytes != purchase.contentSize) revert PriceMismatch();
+        } else if (block.timestamp <= purchase.paidAt + DOWNLOAD_WINDOW) {
+            revert DownloadStillActive();
+        }
+        purchase.state = State.Settled;
+        uint256 refund = distributionEscrow.settle(
+            purchaseId, reportRoot, confirmedBytes, completed, purchase.buyer, purchase.contentSize, shares
+        );
+        emit SettlementSubmitted(purchaseId, reportRoot, confirmedBytes, shares.length);
+        if (refund != 0) emit PurchaseCancelled(purchaseId, refund);
     }
 
-    function _confirmTransfer(
-        bytes32 purchaseId,
-        address seeder,
-        bytes32[] calldata chunkHashes
-    ) private {
-        if (seeder == address(0)) revert ZeroAddress();
-        if (purchases[purchaseId].state != State.Paid) revert PurchaseNotPaid();
-        distributionEscrow.recordTransfer(purchaseId, seeder, chunkHashes);
-        emit TransferSubmitted(purchaseId, seeder, chunkHashes.length);
+    function cancelPurchase(bytes32 purchaseId) external nonReentrant {
+        Purchase storage purchase = purchases[purchaseId];
+        if (purchase.state != State.Paid) revert PurchaseNotPaid();
+        if (msg.sender != purchase.buyer && msg.sender != purchase.seller) revert Unauthorized();
+        if (block.timestamp <= purchase.paidAt + DOWNLOAD_WINDOW) revert DownloadStillActive();
+        purchase.state = State.Cancelled;
+        uint256 refund = distributionEscrow.cancel(purchaseId, purchase.buyer);
+        emit PurchaseCancelled(purchaseId, refund);
+    }
+
+    function markDisputeResolved(bytes32 purchaseId, bool upheld) external nonReentrant {
+        if (msg.sender != address(distributionEscrow.disputeManager())) revert Unauthorized();
+        Purchase storage purchase = purchases[purchaseId];
+        if (purchase.state != State.Paid) revert PurchaseNotPaid();
+        if (upheld) purchase.state = State.Cancelled;
     }
 
     function getPurchase(bytes32 purchaseId) external view returns (Purchase memory) {
@@ -171,6 +186,6 @@ contract PurchaseManager {
         (bool ok, bytes memory data) = address(usdc).call(
             abi.encodeWithSelector(IERC20.transferFrom.selector, from, to, amount)
         );
-        if (!ok || (data.length != 0 && abi.decode(data, (bool)) != true)) revert TransferFailed();
+        if (!ok || (data.length != 0 && !abi.decode(data, (bool)))) revert TransferFailed();
     }
 }

@@ -146,6 +146,9 @@ enum Command {
         /// Independent indexer address including /p2p/<PeerId>; repeatable.
         #[arg(long)]
         indexer: Vec<String>,
+        /// Verified TON address that receives this node's purchase rewards.
+        #[arg(long)]
+        ton_account: Option<String>,
         /// Disable mDNS local discovery (pure DHT mode).
         #[arg(long)]
         no_mdns: bool,
@@ -430,7 +433,7 @@ async fn main() -> Result<()> {
             println!("OK: all {} chunks and the Merkle root match.", chunks.len());
         }
 
-        Command::Seed { port, bootstrap, relay, indexer, no_mdns } => {
+        Command::Seed { port, bootstrap, relay, indexer, ton_account, no_mdns } => {
             let files = store.list_files()?;
             let seeding: Vec<_> = files.iter().filter(|f| f.role == FileRole::Seeding).collect();
             if seeding.is_empty() {
@@ -456,6 +459,10 @@ async fn main() -> Result<()> {
                 },
             )
             .await?;
+            let ton = ton_account
+                .map(|account| growl_payments::normalize_ton_address(&account))
+                .transpose()?;
+            node.set_seeder_accounts(growl_p2p::SeederAccounts { evm: None, ton });
 
             // DHT provider records and IPFS index announcements are independent:
             // either discovery path remains useful when the other is unavailable.

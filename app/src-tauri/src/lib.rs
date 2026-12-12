@@ -4,9 +4,12 @@
 //! published file and serves download requests from the UI.
 
 mod evm_browser;
+mod game_installation;
+mod game_publishing;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::process::Child;
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;
@@ -18,7 +21,7 @@ use growl_auth::{
 use growl_core::Manifest;
 use growl_p2p::{Node, NodeEvent, SeederAccounts, Web3Download};
 use growl_payments::{
-    verify_purchase, PaymentConfig, PaymentNetwork, PaymentProduct, PaymentStore, Purchase,
+    verify_purchase, PaymentConfig, PaymentNetwork, PaymentProduct, PaymentStore, Purchase, TonAsset,
     Verification,
 };
 use growl_store::rewards::{LeaderboardEntry, SeederProfile};
@@ -28,10 +31,12 @@ use growl_store::{FileRole, Store};
 struct AppState {
     store: growl_p2p::node::SharedStore,
     auth: Mutex<AuthStore>,
+    session_token: Mutex<Option<String>>,
     auth_evm_rpc_urls: HashMap<i64, String>,
     payments: growl_p2p::SharedPaymentStore,
     payment_config: PaymentConfig,
     node: tokio::sync::Mutex<Option<Node>>,
+    running_games: Mutex<HashMap<String, Child>>,
     data_dir: PathBuf,
 }
 
@@ -45,6 +50,11 @@ struct FileInfo {
     role: String,
     chunks_have: u64,
     chunks_total: u64,
+    price_usd_micros: Option<u64>,
+    cover: Option<String>,
+    entry_path: Option<String>,
+    installed: bool,
+    running: bool,
 }
 
 /// Progress payload for the `growl://progress` event.
@@ -58,13 +68,20 @@ struct ProgressEvent {
 
 fn file_info(store: &Store, entry: &growl_store::FileEntry) -> FileInfo {
     let (have, total) = store.progress(&entry.root_hash).unwrap_or((0, 0));
+    let manifest = Manifest::from_json(&entry.manifest_json).ok();
     FileInfo {
         root_hash: entry.root_hash.clone(),
-        name: entry.name.clone(),
+        name: manifest.as_ref().and_then(|manifest| manifest.product.clone())
+            .unwrap_or_else(|| entry.name.clone()),
         size: entry.size,
         role: entry.role.as_str().to_string(),
         chunks_have: have,
         chunks_total: total,
+        price_usd_micros: manifest.as_ref().and_then(|manifest| manifest.price_usd_micros),
+        entry_path: manifest.as_ref().and_then(|manifest| manifest.entry_path.clone()),
+        installed: entry.install_path.as_ref().is_some_and(|path| path.is_dir()),
+        running: false,
+        cover: manifest.and_then(|manifest| manifest.cover),
     }
 }
 
@@ -72,16 +89,28 @@ fn file_info(store: &Store, entry: &growl_store::FileEntry) -> FileInfo {
 fn list_files(state: State<AppState>) -> Result<Vec<FileInfo>, String> {
     let store = state.store.lock().map_err(|e| e.to_string())?;
     let entries = store.list_files().map_err(|e| e.to_string())?;
-    Ok(entries.iter().map(|e| file_info(&store, e)).collect())
+    let mut files = entries.iter().map(|entry| file_info(&store, entry)).collect::<Vec<_>>();
+    drop(store);
+    let mut running = state.running_games.lock().map_err(|e| e.to_string())?;
+    for file in &mut files {
+        file.running = running
+            .get_mut(&file.root_hash)
+            .map(|child| matches!(child.try_wait(), Ok(None)))
+            .unwrap_or(false);
+        if !file.running {
+            running.remove(&file.root_hash);
+        }
+    }
+    Ok(files)
 }
 
-#[tauri::command]
-async fn publish_file(state: State<'_, AppState>, path: String) -> Result<FileInfo, String> {
-    let path = PathBuf::from(&path);
-    let manifest = Manifest::from_file(&path).map_err(|e| e.to_string())?;
+async fn register_publication(
+    state: &State<'_, AppState>,
+    manifest: Manifest,
+    path: PathBuf,
+) -> Result<FileInfo, String> {
     let manifests_dir = state.data_dir.join("manifests");
     manifest.save_to(&manifests_dir).map_err(|e| e.to_string())?;
-
     let info = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         store
@@ -90,12 +119,62 @@ async fn publish_file(state: State<'_, AppState>, path: String) -> Result<FileIn
         let entry = store.get_file(&manifest.root_hash).map_err(|e| e.to_string())?;
         file_info(&store, &entry)
     };
-
-    // Announce the new content in the DHT.
     if let Some(node) = state.node.lock().await.as_ref() {
         node.start_providing(&manifest.root_hash).await;
     }
+    Ok(info)
+}
 
+#[tauri::command]
+async fn publish_file(state: State<'_, AppState>, path: String) -> Result<FileInfo, String> {
+    let path = PathBuf::from(&path);
+    let manifest = Manifest::from_file(&path).map_err(|e| e.to_string())?;
+    register_publication(&state, manifest, path).await
+}
+
+#[tauri::command]
+async fn inspect_game_source(
+    directory_path: Option<String>,
+    file_paths: Vec<String>,
+) -> Result<Vec<game_publishing::SourceFileInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        game_publishing::inspect(directory_path.as_deref(), &file_paths)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn publish_game(
+    state: State<'_, AppState>,
+    input: game_publishing::GamePublicationInput,
+) -> Result<FileInfo, String> {
+    let data_dir = state.data_dir.clone();
+    let prepared = tauri::async_runtime::spawn_blocking(move || {
+        game_publishing::prepare(&data_dir, input)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let install_path = if let Some(entry_path) = prepared.manifest.entry_path.clone() {
+        let data_dir = state.data_dir.clone();
+        let root_hash = prepared.manifest.root_hash.clone();
+        let archive_path = prepared.archive_path.clone();
+        Some(
+            tauri::async_runtime::spawn_blocking(move || {
+                game_installation::install(&archive_path, &data_dir, &root_hash, &entry_path)
+            })
+            .await
+            .map_err(|error| error.to_string())??,
+        )
+    } else {
+        None
+    };
+    let mut info = register_publication(&state, prepared.manifest, prepared.archive_path).await?;
+    if let Some(install_path) = install_path {
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        store.set_game_installation(&info.root_hash, &install_path).map_err(|error| error.to_string())?;
+        info.installed = true;
+    }
     Ok(info)
 }
 
@@ -123,6 +202,9 @@ struct CompletionEvent {
     bytes_fetched: u64,
     web3_confirmations: u64,
     web3_confirmation_failures: u64,
+    web3_report_root: Option<String>,
+    installed: bool,
+    install_error: Option<String>,
 }
 
 #[tauri::command]
@@ -187,9 +269,22 @@ fn spawn_download(
 ) -> Result<(), String> {
     let downloads_dir = data_dir.join("downloads");
     std::fs::create_dir_all(&downloads_dir).map_err(|e| e.to_string())?;
+    let extension = store.lock().ok()
+        .and_then(|store| store.get_file(&root_hash).ok())
+        .and_then(|entry| Manifest::from_json(&entry.manifest_json).ok())
+        .and_then(|manifest| {
+            PathBuf::from(manifest.name).extension().map(|value| value.to_string_lossy().into_owned())
+        })
+        .filter(|extension| !extension.is_empty() && extension.len() <= 8
+            && extension.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        .unwrap_or_else(|| "bin".to_owned());
 
     tauri::async_runtime::spawn(async move {
-        let output = downloads_dir.join(format!("{}.bin", &root_hash[..16.min(root_hash.len())]));
+        let output = downloads_dir.join(format!(
+            "{}.{}",
+            &root_hash[..16.min(root_hash.len())],
+            extension,
+        ));
         let app_progress = app.clone();
         let root = root_hash.clone();
         let result = growl_p2p::download_file_with_web3(
@@ -213,6 +308,39 @@ fn spawn_download(
 
         match &result {
             Ok(summary) => {
+                let entry_path = store.lock().ok()
+                    .and_then(|store| store.get_file(&root_hash).ok())
+                    .and_then(|entry| Manifest::from_json(&entry.manifest_json).ok())
+                    .and_then(|manifest| manifest.entry_path);
+                let (installed, install_error) = if let Some(entry_path) = entry_path {
+                    let archive_path = summary.path.clone();
+                    let install_data_dir = data_dir.clone();
+                    let install_root = root_hash.clone();
+                    match tauri::async_runtime::spawn_blocking(move || {
+                        game_installation::install(
+                            &archive_path,
+                            &install_data_dir,
+                            &install_root,
+                            &entry_path,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(Ok(install_path)) => {
+                            let result = store.lock().ok()
+                                .map(|store| store.set_game_installation(&root_hash, &install_path));
+                            match result {
+                                Some(Ok(())) => (true, None),
+                                Some(Err(error)) => (false, Some(error.to_string())),
+                                None => (false, Some("Could not record game installation".into())),
+                            }
+                        }
+                        Ok(Err(error)) => (false, Some(error)),
+                        Err(error) => (false, Some(error.to_string())),
+                    }
+                } else {
+                    (false, None)
+                };
                 let _ = app.emit(
                     "growl://download-complete",
                     CompletionEvent {
@@ -221,6 +349,9 @@ fn spawn_download(
                         bytes_fetched: summary.bytes_fetched,
                         web3_confirmations: summary.web3_confirmations,
                         web3_confirmation_failures: summary.web3_confirmation_failures,
+                        web3_report_root: summary.web3_report_root.clone(),
+                        installed,
+                        install_error,
                     },
                 );
             }
@@ -231,6 +362,47 @@ fn spawn_download(
     });
 
     Ok(())
+}
+
+#[tauri::command]
+fn prepare_partial_settlement(
+    state: State<AppState>,
+    token: String,
+    purchase_id: String,
+    accept_reviewed_findings: bool,
+) -> Result<growl_payments::SettlementReport, String> {
+    let profile = authenticated_profile(&state, &token)?;
+    let purchase = {
+        let payments = state.payments.lock().map_err(|error| error.to_string())?;
+        payments.get_purchase(&purchase_id, &profile.id).map_err(|error| error.to_string())?
+    };
+    let manifest = {
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        let entry = store.get_file(&purchase.product_id).map_err(|error| error.to_string())?;
+        Manifest::from_json(&entry.manifest_json).map_err(|error| error.to_string())?
+    };
+    state.payments.lock().map_err(|error| error.to_string())?
+        .prepare_settlement_report(
+            &profile.id,
+            &purchase_id,
+            &manifest,
+            growl_payments::DownloadCompletion::ExpiredPartial,
+            accept_reviewed_findings,
+            growl_payments::now_ms().map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn export_settlement_evidence(
+    state: State<AppState>,
+    token: String,
+    purchase_id: String,
+) -> Result<growl_payments::SettlementEvidence, String> {
+    let profile = authenticated_profile(&state, &token)?;
+    state.payments.lock().map_err(|error| error.to_string())?
+        .export_settlement_evidence(&profile.id, &purchase_id)
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -279,24 +451,13 @@ fn get_receipt_count(state: State<AppState>, root_hash: String) -> Result<usize,
     Ok(store.receipts_for(&root_hash).map_err(|e| e.to_string())?.len())
 }
 
-const SESSION_KEYRING_SERVICE: &str = "com.growl.app";
-const SESSION_KEYRING_ACCOUNT: &str = "web3-session-v1";
-
-fn session_entry() -> Result<keyring::Entry, String> {
-    keyring::Entry::new(SESSION_KEYRING_SERVICE, SESSION_KEYRING_ACCOUNT)
-        .map_err(|error| format!("system credential store is unavailable: {error}"))
-}
-
-fn persist_session(state: &AppState, token: &str) -> Result<(), String> {
+fn activate_session(state: &AppState, token: &str) -> Result<(), String> {
     let result = (|| {
-        let previous = stored_session_token()?;
-        session_entry()?
-            .set_password(token)
-            .map_err(|error| format!("could not save the session in the system credential store: {error}"))?;
-        if let Some(previous) = previous.filter(|previous| previous != token) {
-            let auth = state.auth.lock().map_err(|e| e.to_string())?;
-            auth.logout(&previous).map_err(|e| e.to_string())?;
-        }
+        let auth = state.auth.lock().map_err(|e| e.to_string())?;
+        auth.logout_other_sessions(token).map_err(|e| e.to_string())?;
+        drop(auth);
+        let mut active = state.session_token.lock().map_err(|e| e.to_string())?;
+        *active = Some(token.to_owned());
         Ok(())
     })();
     if result.is_err() {
@@ -307,19 +468,13 @@ fn persist_session(state: &AppState, token: &str) -> Result<(), String> {
     result
 }
 
-fn stored_session_token() -> Result<Option<String>, String> {
-    match session_entry()?.get_password() {
-        Ok(token) => Ok(Some(token)),
-        Err(keyring::Error::NoEntry) => Ok(None),
-        Err(error) => Err(format!("could not read the saved session: {error}")),
-    }
+fn active_session_token(state: &AppState) -> Result<Option<String>, String> {
+    Ok(state.session_token.lock().map_err(|e| e.to_string())?.clone())
 }
 
-fn clear_stored_session() -> Result<(), String> {
-    match session_entry()?.delete_password() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(error) => Err(format!("could not remove the saved session: {error}")),
-    }
+fn clear_active_session(state: &AppState) -> Result<(), String> {
+    state.session_token.lock().map_err(|e| e.to_string())?.take();
+    Ok(())
 }
 
 #[tauri::command]
@@ -336,7 +491,9 @@ fn create_evm_challenge(
 #[tauri::command]
 fn create_ton_challenge(state: State<AppState>) -> Result<AuthChallenge, String> {
     let auth = state.auth.lock().map_err(|e| e.to_string())?;
-    auth.create_ton_challenge().map_err(|e| e.to_string())
+    let challenge = auth.create_ton_challenge().map_err(|e| e.to_string())?;
+    tracing::info!("TON auth: challenge created");
+    Ok(challenge)
 }
 
 fn seeder_accounts(profile: &Profile) -> SeederAccounts {
@@ -346,7 +503,7 @@ fn seeder_accounts(profile: &Profile) -> SeederAccounts {
             WalletNetwork::Evm if wallet.chain_id == 8453 => {
                 accounts.evm = Some(wallet.address.clone());
             }
-            WalletNetwork::Ton if wallet.chain_id == -239 => {
+            WalletNetwork::Ton if matches!(wallet.chain_id, -239 | -3) => {
                 accounts.ton = Some(wallet.address.clone());
             }
             _ => {}
@@ -387,7 +544,7 @@ async fn authenticate_evm(
         let auth = state.auth.lock().map_err(|e| e.to_string())?;
         auth.complete_evm_contract(prepared, contract_proof).map_err(|e| e.to_string())?
     };
-    persist_session(&state, &outcome.token)?;
+    activate_session(&state, &outcome.token)?;
     sync_seeder_accounts(&state, seeder_accounts(&outcome.profile)).await;
     Ok(outcome)
 }
@@ -419,21 +576,28 @@ async fn verify_ton(
     proof: TonProof,
     token: Option<String>,
 ) -> Result<AuthOutcome, String> {
+    tracing::info!("TON auth: proof received from TON Connect");
     let outcome = {
         let auth = state.auth.lock().map_err(|e| e.to_string())?;
-        auth.verify_ton(&challenge_id, &account, &proof, token.as_deref())
-            .map_err(|e| e.to_string())?
+        match auth.verify_ton(&challenge_id, &account, &proof, token.as_deref()) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::warn!("TON auth: proof rejected: {error}");
+                return Err(error.to_string());
+            }
+        }
     };
-    persist_session(&state, &outcome.token)?;
+    activate_session(&state, &outcome.token)?;
     sync_seeder_accounts(&state, seeder_accounts(&outcome.profile)).await;
+    tracing::info!("TON auth: proof verified, memory session activated");
     Ok(outcome)
 }
 
 #[tauri::command]
-async fn resume_stored_session(
+async fn resume_memory_session(
     state: State<'_, AppState>,
 ) -> Result<Option<AuthOutcome>, String> {
-    let Some(token) = stored_session_token()? else {
+    let Some(token) = active_session_token(&state)? else {
         return Ok(None);
     };
     let outcome = {
@@ -447,7 +611,7 @@ async fn resume_stored_session(
     if let Some(outcome) = &outcome {
         sync_seeder_accounts(&state, seeder_accounts(&outcome.profile)).await;
     } else {
-        clear_stored_session()?;
+        clear_active_session(&state)?;
     }
     Ok(outcome)
 }
@@ -458,7 +622,7 @@ async fn logout(state: State<'_, AppState>, token: String) -> Result<(), String>
         let auth = state.auth.lock().map_err(|e| e.to_string())?;
         auth.logout(&token).map_err(|e| e.to_string())?;
     }
-    clear_stored_session()?;
+    clear_active_session(&state)?;
     sync_seeder_accounts(&state, SeederAccounts::default()).await;
     Ok(())
 }
@@ -479,11 +643,73 @@ struct PaymentCatalog {
     products: Vec<PaymentProduct>,
     evm_enabled: bool,
     ton_enabled: bool,
+    ton_chain_id: i64,
+    ton_asset: String,
 }
 
 fn authenticated_profile(state: &AppState, token: &str) -> Result<Profile, String> {
     let auth = state.auth.lock().map_err(|e| e.to_string())?;
     auth.resume_session(token).map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GameLaunchResult {
+    pid: u32,
+}
+
+#[tauri::command]
+fn launch_game(
+    state: State<AppState>,
+    token: String,
+    root_hash: String,
+) -> Result<GameLaunchResult, String> {
+    authenticated_profile(&state, &token)?;
+    let (install_path, entry_path) = {
+        let store = state.store.lock().map_err(|error| error.to_string())?;
+        let entry = store.get_file(&root_hash).map_err(|error| error.to_string())?;
+        if entry.role != FileRole::Seeding {
+            return Err("Game download is not complete".into());
+        }
+        let manifest = Manifest::from_json(&entry.manifest_json).map_err(|error| error.to_string())?;
+        let install_path = entry.install_path.ok_or("Game is not installed")?;
+        let entry_path = manifest.entry_path.ok_or("This publication has no launch file")?;
+        (install_path, entry_path)
+    };
+    let executable = game_installation::resolve_entry(&install_path, &entry_path)?;
+    let mut running = state.running_games.lock().map_err(|error| error.to_string())?;
+    if let Some(child) = running.get_mut(&root_hash) {
+        if matches!(child.try_wait(), Ok(None)) {
+            return Err("Game is already running".into());
+        }
+    }
+    running.remove(&root_hash);
+    let child = game_installation::launch(&executable)?;
+    let pid = child.id();
+    running.insert(root_hash, child);
+    Ok(GameLaunchResult { pid })
+}
+
+#[tauri::command]
+fn stop_game(state: State<AppState>, token: String, root_hash: String) -> Result<(), String> {
+    authenticated_profile(&state, &token)?;
+    let child = state.running_games.lock().map_err(|error| error.to_string())?.remove(&root_hash);
+    if let Some(mut child) = child {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    Ok(())
+}
+
+fn payment_product(file: &growl_store::FileEntry, config: &PaymentConfig) -> PaymentProduct {
+    let manifest = Manifest::from_json(&file.manifest_json).ok();
+    PaymentProduct {
+        root_hash: file.root_hash.clone(),
+        title: manifest.as_ref().and_then(|manifest| manifest.product.clone())
+            .unwrap_or_else(|| file.name.clone()),
+        price_usd_micros: manifest.and_then(|manifest| manifest.price_usd_micros)
+            .unwrap_or(config.product_price_usd_micros),
+    }
 }
 
 #[tauri::command]
@@ -494,13 +720,17 @@ fn payment_catalog(state: State<AppState>, token: String) -> Result<PaymentCatal
         store.list_files().map_err(|e| e.to_string())?
     };
     Ok(PaymentCatalog {
-        products: files.into_iter().map(|file| PaymentProduct {
-            root_hash: file.root_hash,
-            title: file.name,
-            price_usd_micros: state.payment_config.product_price_usd_micros,
-        }).collect(),
+        products: files.iter()
+            .map(|file| payment_product(file, &state.payment_config))
+            .collect(),
         evm_enabled: state.payment_config.ready(PaymentNetwork::Evm),
         ton_enabled: state.payment_config.ready(PaymentNetwork::Ton),
+        ton_chain_id: state.payment_config.ton_chain_id,
+        ton_asset: match state.payment_config.ton_asset {
+            TonAsset::NativeTon => "TON".to_owned(),
+            TonAsset::Jetton if state.payment_config.ton_chain_id == -3 => "USDTT".to_owned(),
+            TonAsset::Jetton => "USDT".to_owned(),
+        },
     })
 }
 
@@ -516,11 +746,7 @@ fn create_payment(
     let product = {
         let store = state.store.lock().map_err(|e| e.to_string())?;
         let file = store.get_file(&root_hash).map_err(|e| e.to_string())?;
-        PaymentProduct {
-            root_hash: file.root_hash,
-            title: file.name,
-            price_usd_micros: state.payment_config.product_price_usd_micros,
-        }
+        payment_product(&file, &state.payment_config)
     };
     let payments = state.payments.lock().map_err(|e| e.to_string())?;
     let purchase = payments.create_purchase(
@@ -619,8 +845,10 @@ pub fn run() {
             let store = Store::open(&data_dir.join("state.db")).expect("open store");
             let store: growl_p2p::node::SharedStore = Arc::new(Mutex::new(store));
             let auth = AuthStore::open(&data_dir.join("auth.db")).expect("open auth store");
-            let domain = std::env::var("GROWL_AUTH_DOMAIN").unwrap_or_else(|_| "growl.app".to_owned());
-            let uri = std::env::var("GROWL_AUTH_URI").unwrap_or_else(|_| "https://growl.app".to_owned());
+            let domain = std::env::var("GROWL_AUTH_DOMAIN")
+                .unwrap_or_else(|_| "rraawwrr67.github.io".to_owned());
+            let uri = std::env::var("GROWL_AUTH_URI")
+                .unwrap_or_else(|_| "https://rraawwrr67.github.io/growl-ton-assets".to_owned());
             assert!(!domain.trim().is_empty() && !domain.chars().any(char::is_whitespace), "invalid GROWL_AUTH_DOMAIN");
             assert!(uri.starts_with("https://") || uri.starts_with("http://"), "GROWL_AUTH_URI must use HTTP(S)");
             let auth = auth.with_origin(domain, uri);
@@ -675,10 +903,12 @@ pub fn run() {
             app.manage(AppState {
                 store,
                 auth: Mutex::new(auth),
+                session_token: Mutex::new(None),
                 auth_evm_rpc_urls,
                 payments,
                 payment_config,
                 node: tokio::sync::Mutex::new(Some(node)),
+                running_games: Mutex::new(HashMap::new()),
                 data_dir,
             });
 
@@ -687,10 +917,16 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_files,
             publish_file,
+            inspect_game_source,
+            publish_game,
+            launch_game,
+            stop_game,
             get_peers,
             get_peer_id,
             download_file,
             download_purchased_file,
+            prepare_partial_settlement,
+            export_settlement_evidence,
             get_balances,
             faucet,
             get_seeder_profile,
@@ -701,7 +937,7 @@ pub fn run() {
             verify_evm,
             connect_evm_browser,
             verify_ton,
-            resume_stored_session,
+            resume_memory_session,
             logout,
             save_profile_settings,
             payment_catalog,
@@ -712,4 +948,52 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Growl");
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marketplace_metadata_reaches_store_file_info_and_payment_product() {
+        let chunk_hash = growl_core::hash_to_hex(&growl_core::sha256(b"game archive"));
+        let mut manifest = Manifest {
+            version: 1,
+            name: "Test_Game.zip".into(),
+            size: 12,
+            chunk_size: 1024,
+            chunk_hashes: vec![chunk_hash],
+            root_hash: growl_core::hash_to_hex(&growl_core::sha256(b"game archive")),
+            algo: "fixed".into(),
+            product: Some("Test Game".into()),
+            content_version: Some(1),
+            price_usd_micros: Some(4_990_000),
+            cover: Some("data:image/png;base64,AAAA".into()),
+            entry_path: None,
+            chunk_lengths: vec![],
+        };
+        manifest.validate().unwrap();
+        let store = Store::open_in_memory().unwrap();
+        store.upsert_file(&manifest, FileRole::Seeding, &PathBuf::from("game.zip")).unwrap();
+        let entry = store.get_file(&manifest.root_hash).unwrap();
+
+        let info = file_info(&store, &entry);
+        let product = payment_product(&entry, &PaymentConfig::default());
+
+        assert_eq!(info.name, "Test Game");
+        assert_eq!(info.price_usd_micros, Some(4_990_000));
+        assert_eq!(info.cover.as_deref(), Some("data:image/png;base64,AAAA"));
+        assert_eq!(product.title, "Test Game");
+        assert_eq!(product.price_usd_micros, 4_990_000);
+        assert_eq!(product.root_hash, manifest.root_hash);
+
+        manifest.price_usd_micros = Some(9_990_000);
+        store.upsert_file(&manifest, FileRole::Seeding, &PathBuf::from("game.zip")).unwrap();
+        let updated = store.get_file(&manifest.root_hash).unwrap();
+        assert_eq!(
+            payment_product(&updated, &PaymentConfig::default()).price_usd_micros,
+            9_990_000,
+        );
+    }
 }

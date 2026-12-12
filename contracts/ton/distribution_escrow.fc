@@ -1,28 +1,33 @@
-;; Growl DistributionEscrow. Every purchase has an independent Jetton budget.
+;; Growl DistributionEscrow: isolated purchase budgets and one aggregate settlement.
 #include "stdlib.fc";
 
 const op::transfer_notification = 0x7362d09c;
 const op::transfer = 0x0f8a7ea5;
 const op::set_escrow_managers = 0x47524500;
 const op::fund_purchase = 0x47524501;
-const op::record_transfer = 0x47524503;
-const op::claim_reward = 0x47524504;
+const op::settle_purchase = 0x47524508;
 const op::freeze_purchase = 0x47524505;
 const op::resolve_dispute = 0x47524506;
-const op::claim_rewards_batch = 0x47524507;
-const challenge_period = 259200;
+const op::cancel_purchase = 0x47524509;
+const op::retry_payout = 0x4752450a;
+const op::reward_payout = 0x4752450b;
+const max_recipients = 16;
+const payout_gas = 50000000;
 
 (slice, slice, slice, slice, cell, cell) load_data() inline {
     slice data = get_data().begin_parse();
-    return (data~load_msg_addr(), data~load_msg_addr(), data~load_msg_addr(),
-        data~load_msg_addr(), data~load_dict(), data~load_dict());
+    slice assets = data~load_ref().begin_parse();
+    slice managers = data~load_ref().begin_parse();
+    return (assets~load_msg_addr(), assets~load_msg_addr(),
+        managers~load_msg_addr(), managers~load_msg_addr(), data~load_dict(), data~load_dict());
 }
 
 () save_data(slice admin, slice jetton_wallet, slice purchase_manager, slice dispute_manager,
-        cell budgets, cell confirmed_chunks) impure inline {
-    set_data(begin_cell().store_slice(admin).store_slice(jetton_wallet)
-        .store_slice(purchase_manager).store_slice(dispute_manager)
-        .store_dict(budgets).store_dict(confirmed_chunks).end_cell());
+        cell budgets, cell payouts) impure inline {
+    cell assets = begin_cell().store_slice(admin).store_slice(jetton_wallet).end_cell();
+    cell managers = begin_cell().store_slice(purchase_manager).store_slice(dispute_manager).end_cell();
+    set_data(begin_cell().store_ref(assets).store_ref(managers)
+        .store_dict(budgets).store_dict(payouts).end_cell());
 }
 
 () send_message(slice destination, int value, cell body) impure inline {
@@ -32,32 +37,63 @@ const challenge_period = 259200;
     send_raw_message(message, 0);
 }
 
-() send_jettons(slice jetton_wallet, slice destination, int amount, int query_id) impure inline {
-    cell body = begin_cell()
-        .store_uint(op::transfer, 32).store_uint(query_id, 64)
-        .store_coins(amount).store_slice(destination).store_slice(destination)
-        .store_uint(0, 1).store_coins(0).store_uint(0, 1).end_cell();
-    send_message(jetton_wallet, 50000000, body);
+() send_asset(slice jetton_wallet, slice destination, int amount, int query_id) impure inline {
+    slice unset = begin_cell().store_uint(0, 2).end_cell().begin_parse();
+    if (equal_slice_bits(jetton_wallet, unset)) {
+        ;; Keep the tiny payout body inline so a bounced message retains op/query id.
+        cell message = begin_cell()
+            .store_uint(0x18, 6).store_slice(destination).store_coins(amount)
+            .store_uint(0, 107).store_uint(0, 1)
+            .store_uint(op::reward_payout, 32).store_uint(query_id, 64).end_cell();
+        send_raw_message(message, 0);
+    } else {
+        cell body = begin_cell()
+            .store_uint(op::transfer, 32).store_uint(query_id, 64)
+            .store_coins(amount).store_slice(destination).store_slice(destination)
+            .store_uint(0, 1).store_coins(0).store_uint(0, 1).end_cell();
+        send_message(jetton_wallet, payout_gas, body);
+    }
 }
 
-(int, int, int, int, int, int, cell) parse_budget(cell value) inline {
+(slice, int, int, int, int, int, int, int, int, int, int) parse_budget(cell value) inline {
     slice data = value.begin_parse();
-    return (data~load_coins(), data~load_coins(), data~load_coins(), data~load_coins(),
-        data~load_coins(), data~load_uint(1), data~load_dict());
+    slice parties = data~load_ref().begin_parse();
+    return (parties~load_msg_addr(), data~load_coins(), data~load_uint(64),
+        data~load_coins(), data~load_coins(), data~load_uint(1), data~load_uint(2),
+        data~load_uint(256), data~load_uint(64), data~load_uint(64), data~load_uint(64));
 }
 
-cell build_budget(int total, int allocated, int paid, int refunded, int reward, int frozen, cell rewards) inline {
-    return begin_cell().store_coins(total).store_coins(allocated).store_coins(paid)
-        .store_coins(refunded).store_coins(reward).store_uint(frozen, 1)
-        .store_dict(rewards).end_cell();
+cell build_budget(slice buyer, int total, int confirmed_bytes, int paid, int refunded,
+        int frozen, int state, int report_root, int product_size, int content_version,
+        int settled_at) inline {
+    cell parties = begin_cell().store_slice(buyer).end_cell();
+    return begin_cell().store_ref(parties).store_coins(total).store_uint(confirmed_bytes, 64)
+        .store_coins(paid).store_coins(refunded).store_uint(frozen, 1).store_uint(state, 2)
+        .store_uint(report_root, 256).store_uint(product_size, 64)
+        .store_uint(content_version, 64).store_uint(settled_at, 64).end_cell();
 }
 
-int confirmation_key(int purchase_id, int chunk_hash) inline {
-    return slice_hash(begin_cell().store_uint(purchase_id, 256)
-        .store_uint(chunk_hash, 256).end_cell().begin_parse());
+int payout_query(int purchase_id, slice seeder, int index) inline {
+    return slice_hash(begin_cell().store_uint(purchase_id, 256).store_slice(seeder)
+        .store_uint(index, 32).end_cell().begin_parse()) % 18446744073709551616;
 }
+
+cell payout_value(int purchase_id, slice seeder, int bytes, int amount, int failed) inline {
+    return begin_cell().store_uint(purchase_id, 256).store_slice(seeder)
+        .store_uint(bytes, 64).store_coins(amount).store_uint(failed, 1).end_cell();
+}
+
+() on_bounce(slice in_msg_body) impure;
 
 () recv_internal(int balance, int msg_value, cell in_msg_full, slice in_msg_body) impure {
+    slice message_flags = in_msg_full.begin_parse();
+    if (message_flags~load_uint(4) & 1) {
+        on_bounce(in_msg_body);
+        return ();
+    }
+    if ((in_msg_body.slice_bits() == 1) & (in_msg_body.slice_refs() == 1)) {
+        in_msg_body = in_msg_body~load_ref().begin_parse();
+    }
     if (in_msg_body.slice_empty?()) { return (); }
     int op = in_msg_body~load_uint(32);
     int query_id = in_msg_body~load_uint(64);
@@ -65,206 +101,263 @@ int confirmation_key(int purchase_id, int chunk_hash) inline {
     full_message~skip_bits(4);
     slice sender = full_message~load_msg_addr();
     (slice admin, slice jetton_wallet, slice purchase_manager, slice dispute_manager,
-        cell budgets, cell confirmed_chunks) = load_data();
+        cell budgets, cell payouts) = load_data();
 
     if (op == op::set_escrow_managers) {
         throw_unless(403, equal_slice_bits(sender, admin));
         jetton_wallet = in_msg_body~load_msg_addr();
         purchase_manager = in_msg_body~load_msg_addr();
         dispute_manager = in_msg_body~load_msg_addr();
-        save_data(admin, jetton_wallet, purchase_manager, dispute_manager, budgets, confirmed_chunks);
+        save_data(admin, jetton_wallet, purchase_manager, dispute_manager, budgets, payouts);
         return ();
     }
 
-    if (op == op::transfer_notification) {
-        throw_unless(401, equal_slice_bits(sender, jetton_wallet));
-        int amount = in_msg_body~load_coins();
-        in_msg_body~load_msg_addr();
-        int payload_by_ref = in_msg_body~load_uint(1);
-        slice payload = payload_by_ref ? in_msg_body~load_ref().begin_parse() : in_msg_body;
-        int payload_op = payload~load_uint(32);
-        payload~load_uint(64);
-        throw_unless(400, payload_op == op::fund_purchase);
-        int purchase_id = payload~load_uint(256);
-        int reward = payload~load_coins();
-        throw_unless(402, (amount > 0) & (reward > 0));
+    if ((op == op::fund_purchase) | (op == op::transfer_notification)) {
+        int purchase_id = 0;
+        int total = 0;
+        slice buyer = sender;
+        int product_size = 0;
+        int content_version = 0;
+        if (op == op::fund_purchase) {
+            throw_unless(403, equal_slice_bits(sender, purchase_manager));
+            purchase_id = in_msg_body~load_uint(256);
+            total = msg_value;
+            buyer = in_msg_body~load_msg_addr();
+            product_size = in_msg_body~load_uint(64);
+            content_version = in_msg_body~load_uint(64);
+        } else {
+            throw_unless(401, equal_slice_bits(sender, jetton_wallet));
+            total = in_msg_body~load_coins();
+            in_msg_body~load_msg_addr();
+            int payload_by_ref = in_msg_body~load_uint(1);
+            slice payload = payload_by_ref ? in_msg_body~load_ref().begin_parse() : in_msg_body;
+            throw_unless(400, payload~load_uint(32) == op::fund_purchase);
+            payload~load_uint(64);
+            purchase_id = payload~load_uint(256);
+            buyer = payload~load_msg_addr();
+            product_size = payload~load_uint(64);
+            content_version = payload~load_uint(64);
+        }
+        throw_unless(402, (total > 0) & (product_size > 0));
         (_, int found) = budgets.udict_get_ref?(256, purchase_id);
         throw_unless(409, found == 0);
-        cell budget = build_budget(amount, 0, 0, 0, reward, 0, new_dict());
+        cell budget = build_budget(buyer, total, 0, 0, 0, 0, 0, 0,
+            product_size, content_version, 0);
         budgets = budgets.udict_set_ref(256, purchase_id, budget);
-        save_data(admin, jetton_wallet, purchase_manager, dispute_manager, budgets, confirmed_chunks);
+        save_data(admin, jetton_wallet, purchase_manager, dispute_manager, budgets, payouts);
         return ();
     }
 
-    ;; A batch contains an inline dictionary of (purchase_id, seeder) values.
-    ;; At most 32 Jetton transfer actions are allowed in one call.
-    if (op == op::claim_rewards_batch) {
-        cell claims = in_msg_body~load_ref();
-        int batch_count = 0;
-        int more = 1;
-        while ((batch_count < 32) & more) {
-            (cell remaining, int ignored_key, slice entry, int entry_found) = claims.udict_delete_get_min(256);
-            if (entry_found) {
-                claims = remaining;
-                int batch_purchase_id = entry~load_uint(256);
-                slice batch_seeder = entry~load_msg_addr();
-                (cell batch_value, int batch_found) = budgets.udict_get_ref?(256, batch_purchase_id);
-                throw_unless(404, batch_found);
-                (int batch_total, int batch_allocated, int batch_paid, int batch_refunded,
-                    int batch_reward_per_chunk, int batch_frozen, cell batch_rewards) = parse_budget(batch_value);
-                throw_unless(423, batch_frozen == 0);
-                int batch_seeder_key = slice_hash(batch_seeder);
-                (cell batch_reward_value, int batch_reward_found) = batch_rewards.udict_get_ref?(256, batch_seeder_key);
-                throw_unless(404, batch_reward_found);
-                slice batch_stored = batch_reward_value.begin_parse();
-                slice batch_stored_seeder = batch_stored~load_msg_addr();
-                int batch_reward_allocated = batch_stored~load_coins();
-                int batch_reward_paid = batch_stored~load_coins();
-                int batch_claimable_at = batch_stored~load_uint(64);
-                cell batch_chunks = batch_stored~load_dict();
-                int batch_amount = batch_reward_allocated - batch_reward_paid;
-                throw_unless(402, batch_amount > 0);
-                throw_unless(423, now() >= batch_claimable_at);
-                batch_reward_paid += batch_amount;
-                batch_paid += batch_amount;
-                cell batch_updated_reward = begin_cell().store_slice(batch_stored_seeder)
-                    .store_coins(batch_reward_allocated).store_coins(batch_reward_paid)
-                    .store_uint(batch_claimable_at, 64).store_dict(batch_chunks).end_cell();
-                batch_rewards = batch_rewards.udict_set_ref(256, batch_seeder_key, batch_updated_reward);
-                budgets = budgets.udict_set_ref(256, batch_purchase_id,
-                    build_budget(batch_total, batch_allocated, batch_paid, batch_refunded,
-                        batch_reward_per_chunk, batch_frozen, batch_rewards));
-                send_jettons(jetton_wallet, batch_seeder, batch_amount, query_id);
-                batch_count += 1;
-            }
-            more = entry_found;
-        }
-        (_, _, int left) = claims.udict_get_min?(256);
-        throw_unless(402, left == 0);
-        save_data(admin, jetton_wallet, purchase_manager, dispute_manager, budgets, confirmed_chunks);
+    if (op == op::retry_payout) {
+        int old_query = in_msg_body~load_uint(64);
+        (slice old_value, int payout_found) = payouts.udict_get?(64, old_query);
+        throw_unless(404, payout_found);
+        int purchase_id = old_value~load_uint(256);
+        slice seeder = old_value~load_msg_addr();
+        int bytes = old_value~load_uint(64);
+        int amount = old_value~load_coins();
+        throw_unless(402, old_value~load_uint(1) == 1);
+        (cell value, int found) = budgets.udict_get_ref?(256, purchase_id);
+        throw_unless(404, found);
+        (slice buyer, int total, int confirmed_bytes, int paid, int refunded,
+            int frozen, int state, int report_root, int product_size,
+            int content_version, int settled_at) = parse_budget(value);
+        throw_unless(402, state == 1);
+        throw_unless(402, paid + amount + refunded <= total);
+        int new_query = payout_query(purchase_id, seeder, now());
+        while (new_query == old_query) { new_query += 1; }
+        payouts = payouts.udict_set_builder(64, new_query,
+            begin_cell().store_uint(purchase_id, 256).store_slice(seeder)
+                .store_uint(bytes, 64).store_coins(amount).store_uint(0, 1));
+        paid += amount;
+        budgets = budgets.udict_set_ref(256, purchase_id,
+            build_budget(buyer, total, confirmed_bytes, paid, refunded, frozen, state,
+                report_root, product_size, content_version, settled_at));
+        save_data(admin, jetton_wallet, purchase_manager, dispute_manager, budgets, payouts);
+        send_asset(jetton_wallet, seeder, amount, new_query);
         return ();
     }
 
     int purchase_id = in_msg_body~load_uint(256);
     (cell value, int found) = budgets.udict_get_ref?(256, purchase_id);
     throw_unless(404, found);
-    (int total, int allocated, int paid, int refunded, int reward_per_chunk,
-        int frozen, cell rewards) = parse_budget(value);
+    (slice buyer, int total, int confirmed_bytes, int paid, int refunded,
+        int frozen, int state, int report_root, int product_size,
+        int content_version, int settled_at) = parse_budget(value);
 
     if (op == op::freeze_purchase) {
         throw_unless(403, equal_slice_bits(sender, dispute_manager));
-        throw_unless(409, frozen == 0);
+        throw_unless(409, (frozen == 0) & (state == 0));
         budgets = budgets.udict_set_ref(256, purchase_id,
-            build_budget(total, allocated, paid, refunded, reward_per_chunk, 1, rewards));
-        save_data(admin, jetton_wallet, purchase_manager, dispute_manager, budgets, confirmed_chunks);
+            build_budget(buyer, total, confirmed_bytes, paid, refunded, 1, state,
+                report_root, product_size, content_version, settled_at));
+        save_data(admin, jetton_wallet, purchase_manager, dispute_manager, budgets, payouts);
         return ();
     }
 
-    if (op == op::record_transfer) {
+    if (op == op::settle_purchase) {
         throw_unless(403, equal_slice_bits(sender, purchase_manager));
+        throw_unless(409, state == 0);
         throw_unless(423, frozen == 0);
-        slice seeder = in_msg_body~load_msg_addr();
-        int chunk_hash = in_msg_body~load_uint(256);
-        int chunk_key = confirmation_key(purchase_id, chunk_hash);
-        (_, int chunk_already_confirmed) = confirmed_chunks.udict_get_ref?(256, chunk_key);
-        if (chunk_already_confirmed) { return (); }
-        int seeder_key = slice_hash(seeder);
-        (cell reward_value, int reward_found) = rewards.udict_get_ref?(256, seeder_key);
-        int reward_allocated = 0;
-        int reward_paid = 0;
-        int claimable_at = 0;
-        cell chunks = new_dict();
-        if (reward_found) {
-            slice stored = reward_value.begin_parse();
-            stored~load_msg_addr();
-            reward_allocated = stored~load_coins();
-            reward_paid = stored~load_coins();
-            claimable_at = stored~load_uint(64);
-            chunks = stored~load_dict();
+        int new_report_root = in_msg_body~load_uint(256);
+        int report_version = in_msg_body~load_uint(64);
+        int new_total_bytes = in_msg_body~load_uint(64);
+        int completed = in_msg_body~load_uint(1);
+        cell recipients = in_msg_body~load_ref();
+        throw_unless(402, (new_report_root != 0) & (new_total_bytes > 0)
+            & (new_total_bytes <= product_size) & (report_version == content_version));
+        if (completed) {
+            throw_unless(402, new_total_bytes == product_size);
+        } else {
+            throw_unless(410, now() > settled_at);
         }
-        throw_unless(402, allocated + reward_per_chunk + refunded <= total);
-        confirmed_chunks = confirmed_chunks.udict_set_ref(256, chunk_key,
-            begin_cell().store_uint(1, 1).end_cell());
-        chunks = chunks.udict_set_ref(256, chunk_hash, begin_cell().store_uint(1, 1).end_cell());
-        reward_allocated += reward_per_chunk;
-        int next_claimable = now() + challenge_period;
-        if (next_claimable > claimable_at) { claimable_at = next_claimable; }
-        cell updated_reward = begin_cell().store_slice(seeder).store_coins(reward_allocated)
-            .store_coins(reward_paid).store_uint(claimable_at, 64).store_dict(chunks).end_cell();
-        rewards = rewards.udict_set_ref(256, seeder_key, updated_reward);
-        allocated += reward_per_chunk;
+        int distributable = completed ? total : muldiv(total, new_total_bytes, product_size);
+        int count = 0;
+        int allocated = 0;
+        int more = 1;
+        cell pending = recipients;
+        while ((count < max_recipients) & more) {
+            (cell remaining, int ignored_key, slice entry, int entry_found) = pending.udict_delete_get_min(256);
+            if (entry_found) {
+                pending = remaining;
+                slice seeder = entry~load_msg_addr();
+                int bytes = entry~load_uint(64);
+                throw_unless(402, (bytes > 0) & (ignored_key == slice_hash(seeder)));
+                slice unset = begin_cell().store_uint(0, 2).end_cell().begin_parse();
+                throw_unless(403, (equal_slice_bits(seeder, unset) == 0)
+                    & (equal_slice_bits(seeder, buyer) == 0));
+                int amount = muldiv(distributable, bytes, new_total_bytes);
+                throw_unless(402, amount > 0);
+                allocated += amount;
+                count += 1;
+            }
+            more = entry_found;
+        }
+        (_, _, int left) = pending.udict_get_min?(256);
+        throw_unless(402, (left == 0) & (count > 0));
+        throw_unless(402, allocated <= distributable);
+        int refund = total - paid - refunded - allocated;
+        throw_unless(402, refund >= 0);
+        throw_unless(402, msg_value >= count * payout_gas + payout_gas);
+        int refund_credit = refund > 1000000 ? refund : 0;
+
+        state = 1;
+        confirmed_bytes = new_total_bytes;
+        report_root = new_report_root;
+        paid += allocated;
+        refunded += refund_credit;
+        settled_at = now();
         budgets = budgets.udict_set_ref(256, purchase_id,
-            build_budget(total, allocated, paid, refunded, reward_per_chunk, frozen, rewards));
-        save_data(admin, jetton_wallet, purchase_manager, dispute_manager, budgets, confirmed_chunks);
+            build_budget(buyer, total, confirmed_bytes, paid, refunded, frozen, state,
+                report_root, product_size, content_version, settled_at));
+        save_data(admin, jetton_wallet, purchase_manager, dispute_manager, budgets, payouts);
+
+        count = 0;
+        more = 1;
+        while (more) {
+            (cell remaining, int ignored_key, slice entry, int entry_found) = recipients.udict_delete_get_min(256);
+            if (entry_found) {
+                recipients = remaining;
+                slice seeder = entry~load_msg_addr();
+                int bytes = entry~load_uint(64);
+                int amount = muldiv(distributable, bytes, new_total_bytes);
+                int payout_id = payout_query(purchase_id, seeder, count);
+                (slice existing, int query_found) = payouts.udict_get?(64, payout_id);
+                while (query_found) {
+                    payout_id += 1;
+                    (existing, query_found) = payouts.udict_get?(64, payout_id);
+                }
+                payouts = payouts.udict_set_builder(64, payout_id,
+                    begin_cell().store_uint(purchase_id, 256).store_slice(seeder)
+                        .store_uint(bytes, 64).store_coins(amount).store_uint(0, 1));
+                send_asset(jetton_wallet, seeder, amount, payout_id);
+                count += 1;
+            }
+            more = entry_found;
+        }
+        save_data(admin, jetton_wallet, purchase_manager, dispute_manager, budgets, payouts);
+        if (refund_credit > 0) { send_asset(jetton_wallet, buyer, refund_credit, query_id); }
         return ();
     }
 
-    if (op == op::claim_reward) {
-        throw_unless(423, frozen == 0);
-        slice seeder = in_msg_body~load_msg_addr();
-        int seeder_key = slice_hash(seeder);
-        (cell reward_value, int reward_found) = rewards.udict_get_ref?(256, seeder_key);
-        throw_unless(404, reward_found);
-        slice stored = reward_value.begin_parse();
-        slice stored_seeder = stored~load_msg_addr();
-        int reward_allocated = stored~load_coins();
-        int reward_paid = stored~load_coins();
-        int claimable_at = stored~load_uint(64);
-        cell chunks = stored~load_dict();
-        int amount = reward_allocated - reward_paid;
-        throw_unless(402, amount > 0);
-        throw_unless(423, now() >= claimable_at);
-        reward_paid += amount;
-        paid += amount;
-        cell updated_reward = begin_cell().store_slice(stored_seeder).store_coins(reward_allocated)
-            .store_coins(reward_paid).store_uint(claimable_at, 64).store_dict(chunks).end_cell();
-        rewards = rewards.udict_set_ref(256, seeder_key, updated_reward);
+    if (op == op::cancel_purchase) {
+        throw_unless(403, equal_slice_bits(sender, purchase_manager));
+        throw_unless(409, state == 0);
+        int refund = total - paid - refunded;
+        refunded += refund;
+        state = 2;
+        settled_at = now();
         budgets = budgets.udict_set_ref(256, purchase_id,
-            build_budget(total, allocated, paid, refunded, reward_per_chunk, frozen, rewards));
-        save_data(admin, jetton_wallet, purchase_manager, dispute_manager, budgets, confirmed_chunks);
-        send_jettons(jetton_wallet, seeder, amount, query_id);
+            build_budget(buyer, total, confirmed_bytes, paid, refunded, 0, state,
+                report_root, product_size, content_version, settled_at));
+        save_data(admin, jetton_wallet, purchase_manager, dispute_manager, budgets, payouts);
+        if (refund > 0) { send_asset(jetton_wallet, buyer, refund, query_id); }
         return ();
     }
 
     if (op == op::resolve_dispute) {
         throw_unless(403, equal_slice_bits(sender, dispute_manager));
-        throw_unless(409, frozen);
-        slice seeder = in_msg_body~load_msg_addr();
-        slice buyer = in_msg_body~load_msg_addr();
+        throw_unless(409, frozen & (state == 0));
+        in_msg_body~load_msg_addr();
+        buyer = in_msg_body~load_msg_addr();
         int uphold = in_msg_body~load_uint(1);
-        int refund_amount = 0;
+        int dispute_refund = 0;
         if (uphold) {
-            slice unset = begin_cell().store_uint(0, 2).end_cell().begin_parse();
-            if (equal_slice_bits(seeder, unset)) {
-                refund_amount = total - allocated - refunded;
-                refunded += refund_amount;
-            } else {
-                int seeder_key = slice_hash(seeder);
-                (cell reward_value, int reward_found) = rewards.udict_get_ref?(256, seeder_key);
-                throw_unless(404, reward_found);
-                slice stored = reward_value.begin_parse();
-                slice stored_seeder = stored~load_msg_addr();
-                int reward_allocated = stored~load_coins();
-                int reward_paid = stored~load_coins();
-                int claimable_at = stored~load_uint(64);
-                cell chunks = stored~load_dict();
-                refund_amount = reward_allocated - reward_paid;
-                throw_unless(402, refund_amount > 0);
-                reward_allocated -= refund_amount;
-                allocated -= refund_amount;
-                refunded += refund_amount;
-                cell updated_reward = begin_cell().store_slice(stored_seeder).store_coins(reward_allocated)
-                    .store_coins(reward_paid).store_uint(claimable_at, 64).store_dict(chunks).end_cell();
-                rewards = rewards.udict_set_ref(256, seeder_key, updated_reward);
-            }
+            dispute_refund = total - paid - refunded;
+            refunded += dispute_refund;
+            state = 2;
+            settled_at = now();
         }
         budgets = budgets.udict_set_ref(256, purchase_id,
-            build_budget(total, allocated, paid, refunded, reward_per_chunk, 0, rewards));
-        save_data(admin, jetton_wallet, purchase_manager, dispute_manager, budgets, confirmed_chunks);
-        if (refund_amount > 0) { send_jettons(jetton_wallet, buyer, refund_amount, query_id); }
+            build_budget(buyer, total, confirmed_bytes, paid, refunded, 0, state,
+                report_root, product_size, content_version, settled_at));
+        save_data(admin, jetton_wallet, purchase_manager, dispute_manager, budgets, payouts);
+        if (dispute_refund > 0) { send_asset(jetton_wallet, buyer, dispute_refund, query_id); }
         return ();
     }
     throw(400);
+}
+
+() on_bounce(slice in_msg_body) impure {
+    in_msg_body~load_uint(32);
+    int body_by_ref = in_msg_body~load_uint(1);
+    if (body_by_ref) {
+        in_msg_body = in_msg_body~load_ref().begin_parse();
+    }
+    int op = in_msg_body~load_uint(32);
+    if ((op == op::reward_payout) | (op == op::transfer)) {
+        int query_id = in_msg_body~load_uint(64);
+        (slice admin, slice jetton_wallet, slice purchase_manager, slice dispute_manager,
+            cell budgets, cell payouts) = load_data();
+        (slice value, int found) = payouts.udict_get?(64, query_id);
+        if (found) {
+            int purchase_id = value~load_uint(256);
+            slice seeder = value~load_msg_addr();
+            int bytes = value~load_uint(64);
+            int amount = value~load_coins();
+            if (value~load_uint(1) == 0) {
+                payouts = payouts.udict_set_builder(64, query_id,
+                    begin_cell().store_uint(purchase_id, 256).store_slice(seeder)
+                        .store_uint(bytes, 64).store_coins(amount).store_uint(1, 1));
+                (cell budget, int budget_found) = budgets.udict_get_ref?(256, purchase_id);
+                if (budget_found) {
+                    (slice buyer, int total, int confirmed_bytes, int paid, int refunded,
+                        int frozen, int state, int report_root, int product_size,
+                        int content_version, int settled_at) = parse_budget(budget);
+                    paid -= amount;
+                    budgets = budgets.udict_set_ref(256, purchase_id,
+                        build_budget(buyer, total, confirmed_bytes, paid, refunded, frozen, state,
+                            report_root, product_size, content_version, settled_at));
+                }
+                save_data(admin, jetton_wallet, purchase_manager, dispute_manager, budgets, payouts);
+            }
+        }
+    }
+}
+
+(slice, slice, slice, slice) get_configuration() method_id {
+    (slice admin, slice jetton_wallet, slice purchase_manager, slice dispute_manager, _, _) = load_data();
+    return (admin, jetton_wallet, purchase_manager, dispute_manager);
 }
 
 cell get_budget(int purchase_id) method_id {
@@ -278,12 +371,13 @@ int available_budget(int purchase_id) method_id {
     (_, _, _, _, cell budgets, _) = load_data();
     (cell value, int found) = budgets.udict_get_ref?(256, purchase_id);
     throw_unless(404, found);
-    (int total, int allocated, _, int refunded, _, _, _) = parse_budget(value);
-    return total - allocated - refunded;
+    (_, int total, _, int paid, int refunded, _, _, _, _, _, _) = parse_budget(value);
+    return total - paid - refunded;
 }
 
-int chunk_is_confirmed(int purchase_id, int chunk_hash) method_id {
-    (_, _, _, _, _, cell confirmed_chunks) = load_data();
-    (_, int found) = confirmed_chunks.udict_get_ref?(256, confirmation_key(purchase_id, chunk_hash));
-    return found;
+cell get_payout(int query_id) method_id {
+    (_, _, _, _, _, cell payouts) = load_data();
+    (slice payout, int found) = payouts.udict_get?(64, query_id);
+    throw_unless(404, found);
+    return begin_cell().store_slice(payout).end_cell();
 }

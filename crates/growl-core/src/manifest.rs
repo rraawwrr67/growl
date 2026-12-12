@@ -36,6 +36,15 @@ pub struct Manifest {
     /// Product version number (stage 3).
     #[serde(default)]
     pub content_version: Option<u64>,
+    /// USD price in millionths for paid marketplace products.
+    #[serde(default)]
+    pub price_usd_micros: Option<u64>,
+    /// Raster image data URL shared with the manifest.
+    #[serde(default)]
+    pub cover: Option<String>,
+    /// Launchable file relative to the installed game directory.
+    #[serde(default)]
+    pub entry_path: Option<String>,
     /// Per-chunk lengths. Empty for fixed-size manifests (lengths are
     /// derived from `chunk_size`); required for fastcdc.
     #[serde(default)]
@@ -73,6 +82,9 @@ impl Manifest {
             algo: "fixed".to_string(),
             product: None,
             content_version: None,
+            price_usd_micros: None,
+            cover: None,
+            entry_path: None,
             chunk_lengths: vec![],
         })
     }
@@ -132,6 +144,9 @@ impl Manifest {
             algo: "fastcdc".to_string(),
             product,
             content_version,
+            price_usd_micros: None,
+            cover: None,
+            entry_path: None,
             chunk_lengths: chunks.iter().map(|c| c.len).collect(),
         })
     }
@@ -213,6 +228,19 @@ impl Manifest {
             return Err(CoreError::InvalidManifest(
                 "product and content version must be set together".into(),
             ));
+        }
+        if self.price_usd_micros == Some(0) {
+            return Err(CoreError::InvalidManifest("product price is zero".into()));
+        }
+        if let Some(entry) = &self.entry_path {
+            let valid = !entry.is_empty()
+                && entry.len() <= 512
+                && !entry.contains('\\')
+                && !entry.chars().any(char::is_control)
+                && entry.split('/').all(|part| !part.is_empty() && part != "." && part != "..");
+            if !valid || self.product.is_none() {
+                return Err(CoreError::InvalidManifest("invalid game entry path".into()));
+            }
         }
         Ok(())
     }
@@ -305,6 +333,9 @@ mod tests {
             algo: "fixed".into(),
             product: None,
             content_version: None,
+            price_usd_micros: None,
+            cover: None,
+            entry_path: None,
             chunk_lengths: vec![],
         };
         assert_eq!(m.chunk_len(0), Some(0));
@@ -324,6 +355,9 @@ mod tests {
             algo: "fixed".into(),
             product: Some("product".into()),
             content_version: Some(1),
+            price_usd_micros: None,
+            cover: None,
+            entry_path: None,
             chunk_lengths: vec![],
         };
         manifest.validate().unwrap();
