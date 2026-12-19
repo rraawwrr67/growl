@@ -1,27 +1,29 @@
 # Growl
 
-Децентрализованный P2P-маркетплейс цифрового контента.
-Реализованы этапы 1–6: передача файлов, экономика, обновления, репутация,
-Web3-платежи и децентрализованное обнаружение с IPFS-метаданными.
+A decentralized P2P marketplace for digital content.
+Stages 1–6 are implemented: file transfer, economics, updates, reputation,
+Web3 payments, and decentralized discovery with IPFS metadata.
 
-## Структура
+[Russian version](docs/README.ru.md)
+
+## Structure
 
 ```
 crates/
-  growl-core/    # чанкинг, SHA-256, Merkle tree, манифест (без сети)
+  growl-core/    # chunking, SHA-256, Merkle tree, manifest (no networking)
   growl-verification/ # structural/static scanners, malware engines, signed reports
-  growl-store/   # SQLite: состояние раздач и скачиваний, resume
-  growl-p2p/     # DHT, relay/DCUtR, IPFS и независимые индексаторы
+  growl-store/   # SQLite: seeding and download state, resume
+  growl-p2p/     # DHT, relay/DCUtR, IPFS, and independent indexers
   growl-cli/     # growl, growl-bootstrap, growl-relay, growl-indexer
-app/             # frontend (React + TypeScript + Vite), позже — Tauri
+app/             # frontend (React + TypeScript + Vite), later Tauri
 ```
 
-## Контентная адресация
+## Content Addressing
 
-Файл делится на чанки по 256 КБ. Каждый чанк — SHA-256.
-Корень Merkle tree над хешами чанков = `root_hash`, идентификатор контента.
+A file is split into 256 KiB chunks. Each chunk is hashed with SHA-256.
+The Merkle tree root over the chunk hashes is the `root_hash`, the content identifier.
 
-## Сборка и тесты
+## Build and Tests
 
 ```sh
 cargo build --workspace
@@ -31,211 +33,211 @@ cargo test --workspace
 ## CLI
 
 ```sh
-# Опубликовать файл (создаст манифест и начнёт раздачу)
+# Publish a file (creates a manifest and starts seeding)
 growl publish ./movie.mkv
 
-# Список файлов узла
+# List the node's files
 growl list
 
-# Детали и прогресс
+# Details and progress
 growl info <root_hash>
 
-# Проверить локальный файл по манифесту
+# Verify a local file against a manifest
 growl verify ./movie.mkv <root_hash>
 ```
 
-Состояние узла по умолчанию в `./growl-data/` (меняется флагом `--data-dir`),
-поэтому несколько узлов на одной машине запускаются с разными каталогами.
+Node state defaults to `./growl-data/` (configurable with `--data-dir`),
+so multiple nodes can run on one machine with separate directories.
 
-## Децентрализованное обнаружение и хранение
+## Decentralized Discovery and Storage
 
-- Kademlia DHT хранит provider records по 32-байтовому `root_hash`; сидер
-  повторяет анонс до подтверждения и периодически после восстановления связи.
-  mDNS остаётся дополнительным локальным способом обнаружения.
-- `peer-cache.json` сохраняет до 512 пиров и до 8 прямых адресов на пира из DHT,
-  Identify, mDNS и установленных соединений. После перезапуска любой сохранённый
-  пир может стать bootstrap-подсказкой: исходный сервер повторно указывать не нужно.
-  Файл записывается атомарно; адреса и заявленные роли остаются непроверенными
-  подсказками до Noise/Identify и фактического подключения.
-- AutoNAT определяет внешний адрес, Circuit Relay v2 резервирует обходной
-  маршрут, а DCUtR пытается поднять прямое hole-punched соединение. При неудаче
-  hole punching relayed-маршрут не удаляется.
-- `growl-relay --bootstrap` включает независимый Relay в общую DHT. Обычный узел
-  распознаёт протокол Circuit Relay v2 через Identify, автоматически запрашивает
-  reservation и повторяет её после разрыва или истечения адреса. Явный `--relay`
-  остаётся необязательным ручным маршрутом; одновременно используется до 8 Relay.
-- `growl-bootstrap` — отдельный ресурсно ограниченный DHT/Identify/AutoNAT-узел
-  без файлов, кошельков и поискового индекса. Таких независимых узлов может быть
-  сколько угодно; обязательный операторский адрес в коде не задан.
-- `growl publish --ipfs-api` записывает в IPFS два JSON-документа: манифест и
-  метаданные `growl.product.v1`, которые ссылаются на CID манифеста, root hash,
-  продукт, версию и peer id автора. Чтения выполняются параллельно через все
-  endpoint'ы, а каждая запись требует подтверждённого `pin=true` минимум на двух
-  endpoint'ах по умолчанию (или на одном, если настроен только один). Порог меняется
-  `--ipfs-write-quorum`. CID должен содержать SHA2-256; клиент сам хеширует ответ
-  `add/cat` и не доверяет HTTP-статусу или строке CID от сервера.
-- `growl replicate <ROOT_HASH> --ipfs-api ...` восстанавливает или добавляет
-  закрепления исходных документов без изменения CID и времени публикации, затем
-  повторно скачивает и проверяет оба. Для устойчивости endpoint'ы должны принадлежать
-  независимым операторам: несколько URL одного Kubo-процесса не создают репликацию.
-- `growl-indexer` — отдельный независимый поисковый процесс с локальной SQLite.
-  Перед индексацией он сам скачивает оба документа по CID, проверяет их байты,
-  Merkle root, длины чанков и перекрёстные поля метаданных. Подделанное
-  объявление в индекс не попадает.
-- `growl search` опрашивает все переданные `--indexer`, объединяет результаты по
-  metadata CID и повторно проверяет каждый через IPFS. Поэтому индексатор —
-  заменяемая поисковая витрина, а не источник истины о контенте.
-- Скачивание по-прежнему идёт напрямую между участниками по root hash и DHT;
-  IPFS используется для манифестов и метаданных, а не как обязательный файловый
-  шлюз. Проверка манифеста выполняется также при P2P-скачивании.
+- Kademlia DHT stores provider records keyed by the 32-byte `root_hash`; a seeder
+  repeats announcements until acknowledged and periodically after reconnecting.
+  mDNS remains an additional local discovery mechanism.
+- `peer-cache.json` stores up to 512 peers and up to 8 direct addresses per peer from DHT,
+  Identify, mDNS, and established connections. After a restart, any cached
+  peer can serve as a bootstrap hint without specifying the original server again.
+  The file is written atomically; addresses and advertised roles remain unverified
+  hints until Noise/Identify negotiation and an actual connection.
+- AutoNAT determines the external address, Circuit Relay v2 reserves a fallback
+  route, and DCUtR attempts to establish a direct hole-punched connection. If
+  hole punching fails, the relayed route is retained.
+- `growl-relay --bootstrap` joins an independent Relay to the shared DHT. A regular node
+  recognizes the Circuit Relay v2 protocol through Identify, automatically requests a
+  reservation, and renews it after disconnection or address expiry. An explicit `--relay`
+  remains an optional manual route; up to 8 Relays are used simultaneously.
+- `growl-bootstrap` is a separate resource-constrained DHT/Identify/AutoNAT node
+  without files, wallets, or a search index. Any number of independent nodes
+  can run; no mandatory operator address is hardcoded.
+- `growl publish --ipfs-api` writes two JSON documents to IPFS: the manifest and
+  `growl.product.v1` metadata, which reference the manifest CID, root hash,
+  product, version, and author's peer ID. Reads run in parallel across all
+  endpoints, and each write requires a confirmed `pin=true` on at least two
+  endpoints by default (or one if only one is configured). The threshold is set by
+  `--ipfs-write-quorum`. The CID must contain SHA2-256; the client hashes every
+  `add/cat` response itself and trusts neither the HTTP status nor the CID string returned by the server.
+- `growl replicate <ROOT_HASH> --ipfs-api ...` restores or adds
+  pins for the original documents without changing their CIDs or publication time, then
+  downloads and verifies both again. For resilience, endpoints must belong to
+  independent operators: multiple URLs for one Kubo process do not provide replication.
+- `growl-indexer` is a separate independent search process with a local SQLite database.
+  Before indexing, it downloads both documents by CID and verifies their bytes,
+  Merkle root, chunk lengths, and cross-document metadata fields. A forged
+  announcement is not added to the index.
+- `growl search` queries all supplied `--indexer` endpoints, merges results by
+  metadata CID, and verifies each result again through IPFS. An indexer is therefore
+  a replaceable search frontend, not a source of truth about content.
+- Downloads still run directly between peers using the root hash and DHT;
+  IPFS is used for manifests and metadata, not as a mandatory file
+  gateway. Manifest verification is also performed during P2P downloads.
 
-Для IPFS нужен любой совместимый Kubo RPC (обычно `http://127.0.0.1:5001`).
-Долговременная доступность зависит от продолжающегося pinning на независимых
-узлах; кворум при записи не обещает вечное хранение после отключения операторов.
-Kubo RPC должен быть доступен только из доверенной сети, а не открыт в Internet.
-Ниже все адреса приведены как примеры, а не defaults.
+Any compatible Kubo RPC can be used for IPFS (typically `http://127.0.0.1:5001`).
+Long-term availability depends on continued pinning by independent
+nodes; a write quorum does not guarantee permanent storage after operators go offline.
+Kubo RPC must be accessible only from a trusted network, not exposed to the Internet.
+All addresses below are examples, not defaults.
 
 ```sh
 cargo build --workspace
 
-# Независимый bootstrap. Соедините Listening-адрес и Peer ID через /p2p/<PeerId>.
+# Independent bootstrap. Join the listening address and Peer ID with /p2p/<PeerId>.
 growl-bootstrap --port 4002 --external-address /ip4/203.0.113.10/tcp/4002
 
-# Независимый индексатор; bootstrap и IPFS endpoint можно повторять.
+# Independent indexer; bootstrap and IPFS endpoints can be repeated.
 growl-indexer --port 4003 \
   --ipfs-api http://127.0.0.1:5001 \
   --bootstrap /ip4/203.0.113.10/tcp/4002/p2p/<BOOTSTRAP_PEER>
 
-# Независимый Relay присоединяется к DHT и обнаруживается автоматически.
+# An independent Relay joins the DHT and is discovered automatically.
 growl-relay --port 4001 \
   --external-address /ip4/203.0.113.20/tcp/4001 \
   --bootstrap /ip4/203.0.113.10/tcp/4002/p2p/<BOOTSTRAP_PEER>
 
-# Публикация с кворумом 2: оба документа закрепляются на двух операторах.
+# Publication with quorum 2: both documents are pinned by two operators.
 growl publish ./game.bin --product game --version 6 \
   --title "Game, release 6" --description "Delta update" --tag games \
   --ipfs-api http://127.0.0.1:5001 \
   --ipfs-api http://10.0.0.12:5001
 
-# Восстановление тех же CID на новых/восстановленных IPFS-узлах.
+# Restore the same CIDs on new or recovered IPFS nodes.
 growl replicate <ROOT_HASH> \
   --ipfs-api http://127.0.0.1:5001 \
   --ipfs-api http://10.0.0.12:5001
 
-# Provider record в DHT + объявление нескольким независимым индексаторам.
-# --relay не нужен: доступные Relay обнаруживаются через DHT и Identify.
+# DHT provider record plus announcements to multiple independent indexers.
+# --relay is unnecessary: available Relays are discovered through DHT and Identify.
 growl seed \
   --bootstrap /ip4/203.0.113.10/tcp/4002/p2p/<BOOTSTRAP_PEER> \
   --indexer /ip4/203.0.113.30/tcp/4003/p2p/<INDEXER_A> \
   --indexer /ip4/203.0.113.31/tcp/4003/p2p/<INDEXER_B>
 
-# Поиск с независимой проверкой результатов клиентом.
+# Search with independent client-side verification of results.
 growl search "game" \
   --indexer /ip4/203.0.113.30/tcp/4003/p2p/<INDEXER_A> \
   --indexer /ip4/203.0.113.31/tcp/4003/p2p/<INDEXER_B> \
   --ipfs-api http://127.0.0.1:5001
 
-# После поиска файл скачивается у участников сети по root hash.
+# After searching, download the file from network peers by root hash.
 growl download <ROOT_HASH> \
   --bootstrap /ip4/203.0.113.10/tcp/4002/p2p/<BOOTSTRAP_PEER>
 ```
 
-Если индексатор недоступен, DHT-раздача продолжается; если исходный bootstrap
-недоступен, используются другие адреса и локальный peer cache. Отказ одного Relay
-не блокирует поиск остальных. Публичное Internet-развёртывание и успешность hole
-punching для конкретных типов NAT всё ещё требуют отдельной проверки: локальные
-интеграционные тесты доказывают reservation и переподключение, но не NAT traversal.
+If an indexer is unavailable, DHT seeding continues; if the original bootstrap
+is unavailable, other addresses and the local peer cache are used. Failure of one Relay
+does not prevent discovery of others. Public Internet deployment and hole-punching
+success for specific NAT types still require separate testing: local
+integration tests prove reservation and reconnection, but not NAT traversal.
 
-## Этап 5: Web3-платежи
+## Stage 5: Web3 Payments
 
-- Поддержаны Base (`chainId 8453`) с нативным USDC и TON mainnet (`-239`)
-  с USDT-Jetton. Для пользователя обе сети доступны в одном разделе «Покупки».
-- Цена задаётся в USD с шестью знаками и переводится 1:1 в атомарные единицы
-  USDC/USDT без оракула. Значение по умолчанию — `4.99`.
-- Каждый счёт получает случайный 32-байтовый `purchaseId`. В `payments.db`
-  фиксируются продукт, сумма, покупатель, продавец, контракт и срок котировки;
-  каждая покупка является отдельным финансовым обязательством.
-- Покупка на 100 USDC/USDT делится на 90 автору и 10 в индивидуальный бюджет
-  распространения. `DistributionEscrow` не имеет общего пула: подтверждённые
-  награды, выплаты и возвраты учитываются отдельно для каждого `purchaseId`.
-- `ContentRegistry` хранит автора, цену, метаданные, размер и версию контента.
-  `PurchaseManager` сверяет условия покупки с реестром, `LicenseManager` выдаёт
-  одну непередаваемую лицензию на покупку, а `DisputeManager` замораживает
-  оспоренные выплаты. Одноимённые отдельные контракты реализованы и для TON.
-- `TransferAttestation` реализует двойную подпись: покупатель проверяет SHA-256
-  чанка и подписывает `Receipt`, сидер через `co_sign` подписывает `purchaseId`,
-  свой payout-адрес и квитанцию, затем покупатель через `countersign` подписывает
-  полное подтверждение вместе с подписью сидера. Поддержаны Ed25519 и secp256k1.
-- При создании Web3-покупки она связывается с локальным buyer peer. Перед сохранением
-  в локальном SQLite проверяются обе подписи, статус и продукт покупки, buyer peer,
-  timestamp, payout-адрес, SHA-256, длина чанка и Merkle proof. Часть уникальна в
-  рамках покупки независимо от сидера. Эти записи и доказательства остаются off-chain.
-- После завершения скачивания создаётся один `SettlementReport`: Purchase ID, продукт
-  и версия, покупатель, размер контента, уникальные байты каждого сидера, идентификаторы
-  и commitments всех receipts, их Merkle root, выплаты и итоговый статус. Отчёт имеет
-  собственный `reportRoot`; он неизменяем после подготовки. `export_settlement_evidence`
-  дополнительно выдаёт все двойные подписи и content proofs для независимой проверки
-  через `verify_settlement_evidence`, без центральной базы или сервера.
-- Один вызов `settlePurchase`/`settle_purchase` содержит только Purchase ID, report root,
-  размер уникальных данных и не более 16 адресов с долями байтов. Контракт сам вычисляет
-  пропорциональные суммы с округлением вниз; клиент не передаёт произвольные суммы.
-  Повторный вызов не создаёт выплат. Неизрасходованный остаток и пыль округления не
-  могут превысить или изменить бюджет. В TON одна операция порождает внутренние выплаты;
-  лимит 16 выбран ниже лимита action list, а gas выделяется на всю группу. Bounce
-  перевода помечает выплату failed и разрешает `retry_payout` без нового settlement.
-- Модель доверия явная: назначенный при развёртывании `transferVerifier` проверяет
-  off-chain evidence и подозрительные связи, затем подписывает разрешение на settlement.
-  Контракт не доказывает физическую передачу и не проверяет 899 подписей в TVM. Merkle root
-  доказывает только неизменность набора записей. Общий payout-адрес разных peer ID,
-  адрес покупателя и встречные передачи между узлами выявляются как fraud findings;
-  подозрительный отчёт требует явного независимого review. До settlement покупатель,
-  автор или затронутый сидер может открыть спор и заморозить бюджет; arbitrator может
-  отменить оспоренный расчёт и вернуть нераспределённые средства. После final settlement
-  история и выплаты неизменяемы и clawback не обещается.
-- Незавершённое скачивание можно рассчитать только после 7 суток с момента покупки.
-  Сидеры делят `budget × confirmedUniqueBytes / productSize`, а остаток возвращается
-  покупателю. Полный бюджет автоматически не распределяется. Для покупки без подтверждённых
-  частей после того же срока доступна отмена с возвратом всего distribution budget.
-- Живой P2P-обмен выполняет цепочку `SubmitTransferReceipt → seeder co_sign →
-  buyer countersign → Merkle proof → локальное off-chain evidence`. В desktop-приложении
-  кнопка «Скачать продукт и подтверждать передачи» доступна для активной Web3-лицензии;
-  после скачивания возвращается `web3ReportRoot`. Tauri-команды
-  `prepare_partial_settlement` и `export_settlement_evidence` открывают два остальных пути.
-  Ни receipt, ни хеш чанка не отправляются в блокчейн и не порождают сообщение 0.03 TON.
-- Сидер подписывает только свой payout-адрес из подтверждённого кошелька активного
-  профиля; при выходе адреса очищаются. Старый узел без нового варианта протокола
-  или сидер без подтверждённого payout-аккаунта не выдаст денежное подтверждение,
-  но уже проверенный файл останется скачанным. Незавершённый countersign-обмен
-  пока не сохраняется для автоматического retry: durable-очередь начинается после
-  успешной второй подписи.
-- До settlement спор по сидеру или покупке замораживает весь расчёт: on-chain ещё нет
-  отдельных начислений, которые можно было бы безопасно изменить по одному сидеру.
-  Подтверждённый arbitrator'ом спор отменяет распределение и возвращает нераспределённый
-  бюджет. Спор по покупке также отзывает лицензию. Авторские 90 % и уже выполненные
-  выплаты не списываются обратно. Решения принимает назначенный `arbitrator`.
-- EVM-кошелёк выдаёт `approve` только на точную сумму и вызывает `pay` через
-  Viem. Rust проверяет receipt, отправителя, событие `PurchasePaid`, все поля
-  покупки и ожидает 5 подтверждений по умолчанию. Сигнатуры `pay` и события
-  сохранены для совместимости с существующим клиентом.
-- TON Connect отправляет Jetton transfer. Rust связывает hash внешнего
-  сообщения, кошелёк покупателя, Jetton-кошельки и платёжный контракт, затем
-  проверяет `transfer_notification`, сумму и payload. Для TON достаточно
-  включения успешной транзакции; дополнительного masterchain-окна пока нет.
-  Разделение 90/10 и выдача on-chain лицензии выполняются последующими
-  асинхронными TON-сообщениями, а не одной атомарной транзакцией.
-- Локальная лицензия создаётся атомарно с подтверждением покупки и только один
-  раз. Повторное использование транзакции запрещено ограничениями SQLite.
-  Тестовая валюта этапа 2 остаётся отдельной системой.
-- Веб-версия предлагает локальное демо без транзакций. Настоящий платёжный
-  путь выполняется в Tauri с настроенными RPC, контрактами и кошельками.
+- Base (`chainId 8453`) with native USDC and TON mainnet (`-239`)
+  with USDT Jetton are supported. Both networks are available to users in one Purchases section.
+- Prices are specified in USD with six decimal places and converted 1:1 into atomic
+  USDC/USDT units without an oracle. The default is `4.99`.
+- Each purchase receives a random 32-byte `purchaseId`. The `payments.db`
+  records the product, amount, buyer, seller, contract, and quote expiry;
+  each purchase is a separate financial obligation.
+- A purchase of 100 USDC/USDT allocates 90 to the author and 10 to an individual
+  distribution budget. `DistributionEscrow` has no shared pool: confirmed
+  rewards, payouts, and refunds are accounted separately for each `purchaseId`.
+- `ContentRegistry` stores the author, price, metadata, content size, and version.
+  `PurchaseManager` checks purchase terms against the registry, `LicenseManager` issues
+  one non-transferable license per purchase, and `DisputeManager` freezes
+  disputed payouts. Equivalent individual contracts are implemented for TON.
+- `TransferAttestation` implements dual signing: the buyer verifies the chunk's SHA-256
+  hash and signs a `Receipt`; the seeder uses `co_sign` to sign the `purchaseId`,
+  its payout address, and the receipt; then the buyer uses `countersign` to sign
+  the full attestation together with the seeder's signature. Ed25519 and secp256k1 are supported.
+- When a Web3 purchase is created, it is bound to the local buyer peer. Before saving
+  to local SQLite, both signatures, purchase status and product, buyer peer,
+  timestamp, payout address, SHA-256, chunk length, and Merkle proof are verified. Each part is unique
+  within a purchase regardless of the seeder. These records and proofs remain off-chain.
+- After the download completes, one `SettlementReport` is created: Purchase ID, product
+  and version, buyer, content size, each seeder's unique bytes, identifiers
+  and commitments of all receipts, their Merkle root, payouts, and final status. The report has
+  its own immutable `reportRoot` once prepared. `export_settlement_evidence`
+  additionally exports all dual signatures and content proofs for independent verification
+  through `verify_settlement_evidence`, without a central database or server.
+- One `settlePurchase`/`settle_purchase` call contains only the Purchase ID, report root,
+  unique data size, and no more than 16 addresses with byte shares. The contract itself calculates
+  proportional amounts rounded down; the client does not provide arbitrary amounts.
+  Repeated calls do not create payouts. The unspent remainder and rounding dust can
+  neither exceed nor change the budget. In TON, one operation produces internal payouts;
+  the limit of 16 is below the action-list limit, and gas covers the entire group. A bounced
+  transfer marks the payout as failed and permits `retry_payout` without a new settlement.
+- The trust model is explicit: the `transferVerifier` assigned at deployment checks
+  off-chain evidence and suspicious relationships, then signs authorization for settlement.
+  The contract does not prove physical transfer and does not verify 899 signatures in the TVM. The Merkle root
+  proves only the immutability of the record set. A payout address shared by different peer IDs,
+  the buyer's address, and reciprocal transfers between nodes are detected as fraud findings;
+  a suspicious report requires explicit independent review. Before settlement, the buyer,
+  author, or an affected seeder can open a dispute and freeze the budget; the arbitrator can
+  cancel the disputed settlement and return undistributed funds. After final settlement,
+  history and payouts are immutable and clawback is not guaranteed.
+- An incomplete download can be settled only 7 days after purchase.
+  Seeders share `budget × confirmedUniqueBytes / productSize`, and the remainder is returned
+  to the buyer. The full budget is not distributed automatically. For a purchase with no confirmed
+  parts, cancellation returning the entire distribution budget is available after the same period.
+- Live P2P exchange performs the `SubmitTransferReceipt → seeder co_sign →
+  buyer countersign → Merkle proof → local off-chain evidence` chain. In the desktop app,
+  the "Download product and attest transfers" button is available for an active Web3 license;
+  after downloading, it returns the `web3ReportRoot`. The Tauri commands
+  `prepare_partial_settlement` and `export_settlement_evidence` expose the other two paths.
+  Neither receipts nor chunk hashes are sent on-chain or produce a 0.03 TON message.
+- A seeder signs only its own payout address from the active profile's verified wallet;
+  addresses are cleared on logout. An old node without the new protocol variant
+  or a seeder without a verified payout account cannot issue a payment attestation,
+  but an already verified file remains downloaded. An incomplete countersign exchange
+  is not yet persisted for automatic retry: the durable queue starts after
+  the second signature succeeds.
+- Before settlement, a dispute against a seeder or purchase freezes the entire settlement:
+  there are no separate on-chain accruals that could be safely changed for one seeder.
+  A dispute confirmed by the arbitrator cancels distribution and returns the undistributed
+  budget. A purchase dispute also revokes the license. The author's 90% and completed
+  payouts are not clawed back. Decisions are made by the assigned `arbitrator`.
+- The EVM wallet issues `approve` only for the exact amount and calls `pay` through
+  Viem. Rust verifies the receipt, sender, `PurchasePaid` event, all purchase
+  fields, and waits for 5 confirmations by default. The `pay` and event
+  signatures are preserved for compatibility with the existing client.
+- TON Connect sends a Jetton transfer. Rust links the external-message
+  hash, buyer wallet, Jetton wallets, and payment contract, then verifies the
+  `transfer_notification`, amount, and payload. Inclusion in a successful transaction
+  is sufficient for TON; there is no additional masterchain window yet.
+  The 90/10 split and on-chain license issuance are performed by subsequent
+  asynchronous TON messages, not one atomic transaction.
+- The local license is created atomically with purchase confirmation and only
+  once. Transaction reuse is prohibited by SQLite constraints.
+  The Stage 2 test currency remains a separate system.
+- The web version provides a local demo without transactions. The actual payment
+  flow runs in Tauri with configured RPC endpoints, contracts, and wallets.
 
-Настройки приведены в `app/.env.example`. Для Tauri переменные `GROWL_*`
-должны быть переданы процессу; `VITE_*` используются frontend-кодом.
-Публичный TON Center endpoint без API-ключа ограничивается примерно одним
-запросом в секунду; для реальной работы рекомендуется ключ.
+Settings are listed in `app/.env.example`. For Tauri, `GROWL_*`
+variables must be passed to the process; `VITE_*` variables are used by the frontend.
+The public TON Center endpoint without an API key is limited to approximately one
+request per second; an API key is recommended for real usage.
 
 ```sh
-# Solidity: тесты и развёртывание (требуется Foundry)
+# Solidity: tests and deployment (Foundry required)
 cd contracts/evm
 forge test
 DEPLOYER_PRIVATE_KEY=<key> \
@@ -243,30 +245,30 @@ USDC_ADDRESS=0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913 \
 TRANSFER_VERIFIER_ADDRESS=<verifier> ARBITRATOR_ADDRESS=<arbitrator> \
   forge script script/Deploy.s.sol:Deploy --rpc-url "$GROWL_EVM_RPC_URL" --broadcast
 
-# Автор регистрирует root hash продукта и условия до первой покупки.
+# The author registers the product root hash and terms before the first purchase.
 cast send "$CONTENT_REGISTRY" \
   "registerProduct(bytes32,bytes32,uint256,uint64,uint64)" \
   "$PRODUCT_ID" "$METADATA_HASH" "$PRICE_ATOMIC" "$PRODUCT_SIZE_BYTES" "$CONTENT_VERSION" \
   --rpc-url "$GROWL_EVM_RPC_URL" --private-key "$AUTHOR_PRIVATE_KEY"
 
-# FunC: legacy payments.fc и пять новых контрактов в build/*.boc, build/*.fift
+# FunC: legacy payments.fc and five new contracts in build/*.boc, build/*.fift
 cd ../ton
 npm install
 npm run build
 ```
 
-Для TON необходимо развернуть и связать все пять контрактов, задать их Jetton
-wallet и передать адрес `PurchaseManager` в `GROWL_TON_PAYMENT_CONTRACT`.
-Прежние Testnet-контракты относятся к per-receipt схеме и несовместимы с
-`settlementVersion=2`; новые пять контрактов должны быть развёрнуты заново. Mainnet-платежи
-не выполнялись, контракты не проходили аудит.
+For TON, all five contracts must be deployed and linked, their Jetton
+wallets configured, and the `PurchaseManager` address passed in `GROWL_TON_PAYMENT_CONTRACT`.
+The previous Testnet contracts use the per-receipt scheme and are incompatible with
+`settlementVersion=2`; the five new contracts must be deployed from scratch. Mainnet payments
+have not been performed, and the contracts have not been audited.
 
 ```sh
-# 899 receipts, один settlement, три выплаты, replay/partial/dispute/bounce tests.
+# 899 receipts, one settlement, three payouts, replay/partial/dispute/bounce tests.
 cd contracts/ton
 npm run build && npm run build:testnet && npm run test:sandbox
 
-# Live-сценарий использует evidence реальных трёх P2P-узлов.
+# The live scenario uses evidence from three real P2P nodes.
 cd ../..
 GROWL_TESTNET_REPORT="$PWD/target/testnet-batch-evidence.json" \
 GROWL_TESTNET_BUYER=<buyer-testnet-address> \
@@ -279,307 +281,306 @@ REPORT_FILE=../../target/testnet-batch-evidence.json npm run purchase:testnet --
 REPORT_FILE=../../target/testnet-batch-evidence.json npm run settle:testnet -- --broadcast --replay
 ```
 
-## Тестовая публикация игры в desktop
+## Test Game Publication on Desktop
 
-Кнопка «Добавить игру» открывает минимальную форму публикации: название, цена в USD,
-PNG/JPEG/WebP-обложка до 512 КиБ и один или несколько файлов игры. Rust собирает файлы
-в ZIP в каталоге `game/` внутри архива, вычисляет обычные Growl chunk hashes и Merkle
-root, регистрирует пакет в `Store` и анонсирует его в DHT. Это настоящая раздача через
-текущий P2P-узел, а не отдельная демо-запись.
+The "Add game" button opens a minimal publication form: title, price in USD,
+a PNG/JPEG/WebP cover up to 512 KiB, and one or more game files. Rust packages the files
+into a ZIP with a `game/` directory inside, calculates standard Growl chunk hashes and the Merkle
+root, registers the package in `Store`, and announces it to the DHT. This is real seeding through
+the current P2P node, not a separate demo record.
 
-Название, цена и data URL обложки сохраняются в том же P2P-manifest. Поэтому карточки
-магазина, главной и библиотеки используют обложку, checkout открывается для выбранного
-root hash, а платёжная котировка фиксирует индивидуальную цену. Старые manifest без этих
-полей остаются совместимыми и используют прежнюю цену из `GROWL_PRODUCT_PRICE_USD`.
-После скачивания пакет получает расширение `.zip`.
+The title, price, and cover data URL are stored in the same P2P manifest. Store, home, and
+library cards therefore use the cover, checkout opens for the selected
+root hash, and the payment quote locks in the individual price. Older manifests without these
+fields remain compatible and use the previous price from `GROWL_PRODUCT_PRICE_USD`.
+The downloaded package receives a `.zip` extension.
 
-Новые desktop-публикации подписываются отдельной Ed25519-идентичностью издателя.
-Перед первой публикацией в диалоге создаются название издателя и пароль ключа; после
-перезапуска ключ нужно разблокировать. `publisher_id` вычисляется из публичного ключа без
-регистрации на сервере. Приватный ключ хранится в `publisher.json` в app-data каталоге,
-зашифрованный Argon2id + XChaCha20-Poly1305, и не передаётся в P2P/IPFS. Подписанный
-манифест связывает издателя со всеми полями карточки, chunk hashes, Merkle root и
-`release_id`. Новый клиент отклоняет недействительную подпись до скачивания и установки,
-а старые manifest без подписи помечает как legacy unsigned. Это проверка происхождения,
-не антивирусная гарантия и не подтверждение официального сайта. Форматы, границы этапа и
-миграция описаны в `docs/publisher-identity-v1.md`.
+New desktop publications are signed by a separate Ed25519 publisher identity.
+The first publication dialog creates the publisher name and key password; after
+a restart, the key must be unlocked. `publisher_id` is derived from the public key without
+server registration. The private key is stored in `publisher.json` in the app-data directory,
+encrypted with Argon2id + XChaCha20-Poly1305, and is never sent to P2P/IPFS. The signed
+manifest binds the publisher to all card fields, chunk hashes, Merkle root, and
+`release_id`. New clients reject an invalid signature before download and installation,
+and mark older unsigned manifests as legacy unsigned. This is proof of origin,
+not an antivirus guarantee or verification of an official website. Formats, stage boundaries, and
+migration are described in `docs/publisher-identity-v1.md`.
 
 ## Game Verification
 
-После публикации и после проверенного P2P-скачивания Growl выполняет ограниченную
-структурную проверку ZIP, статический анализ и подключённые malware-проверки до установки.
-Path traversal, symlink, повреждённые архивы, превышение лимитов распаковки, вложенные
-архивы и несоответствие платформы получают отдельные findings. Неизвестный код не запускается.
-Sandbox без внешнего изолированного провайдера имеет честный статус `NOT_SCANNED`.
+After publication and after a verified P2P download, Growl performs limited
+structural ZIP checks, static analysis, and configured malware scans before installation.
+Path traversal, symlinks, corrupt archives, extraction-limit violations, nested
+archives, and platform mismatches produce separate findings. Unknown code is not executed.
+Without an external isolated provider, the sandbox has an honest `NOT_SCANNED` status.
 
-Локальный ClamAV подключается автоматически через `clamscan` из `PATH`; путь можно изменить
-через `GROWL_CLAMSCAN_PATH`. Отсутствие или ошибка движка даёт `SCAN_FAILED`, а не ложный
-`VERIFIED`, и не останавливает P2P. Другие движки реализуют `MalwareEngine` в
-`growl-verification`. Версии инструмента и антивирусной базы, проверенные SHA-256, verifier
-identity и результат сохраняются в подписанных отчётах локального узла. Отчёт применим только
-к тому же manifest hash и release ID. Подробности, карантин и повторное сканирование доступны
-в блоке «Безопасность» карточки игры. Автоматическая проверка не гарантирует безопасность;
-архитектура и политика установки описаны в `docs/game-verification-v1.md`.
+Local ClamAV is detected automatically through `clamscan` in `PATH`; the path can be changed
+with `GROWL_CLAMSCAN_PATH`. A missing or failing engine produces `SCAN_FAILED`, not a false
+`VERIFIED`, and does not stop P2P. Other engines implement `MalwareEngine` in
+`growl-verification`. Tool and antivirus database versions, checked SHA-256 hashes, verifier
+identity, and results are stored in the local node's signed reports. A report applies only
+to the same manifest hash and release ID. Details, quarantine, and rescanning are available
+in the game card's Security section. Automatic verification does not guarantee safety;
+the architecture and installation policy are described in `docs/game-verification-v1.md`.
 
-## Децентрализованная сеть проверки
+## Decentralized Verification Network
 
-Протокол `/growl/verification/1` распространяет подписанные `growl.game-verification-report.v2`
-между узлами. Он отделён от передачи игровых чанков и поддерживает push отчётов, pull по
-release ID + manifest hash, кэш после перезапуска и получение кандидатов для проверки.
-Verifier Identity — отдельный зашифрованный Ed25519-ключ с псевдонимным стабильным ID,
-epoch, dual-signed rotation и signed revocation. V1-отчёты прежнего узла остаются локальными.
+The `/growl/verification/1` protocol distributes signed `growl.game-verification-report.v2`
+reports between nodes. It is separate from game chunk transfer and supports report push, pull by
+release ID + manifest hash, caching across restarts, and retrieval of verification candidates.
+Verifier Identity is a separate encrypted Ed25519 key with a stable pseudonymous ID,
+epoch, dual-signed rotation, and signed revocation. V1 reports from the previous node remain local.
 
-Участие в сетевой проверке включается в разделе «Сеть и доверие» карточки игры. Там можно
-создать/разблокировать verifier, выбрать ручной или автоматический режим, задать resource
-limits, выбрать доверенных или исключённых проверяющих и посмотреть историю. Автоматические
-задания работают только при включённом участии, automatic mode и разблокированном ключе.
-Локальная политика `OWN_ONLY`, `ALL`, `TRUSTED`, `GROUPS` фильтрует summary, но не удаляет
-исходные отчёты. Конфликты и просроченные результаты показываются отдельно; количество ключей
-не является голосованием и не создаёт глобального рейтинга. Подробности и ограничения —
+Network verification participation is enabled in the game card's Network and Trust section.
+There you can create/unlock a verifier, select manual or automatic mode, set resource
+limits, choose trusted or excluded verifiers, and view history. Automatic
+jobs run only when participation is enabled, automatic mode is selected, and the key is unlocked.
+The local `OWN_ONLY`, `ALL`, `TRUSTED`, and `GROUPS` policies filter the summary but do not delete
+source reports. Conflicting and expired results are shown separately; the number of keys
+does not constitute a vote or create a global rating. Details and limitations are in
 `docs/decentralized-verification-v1.md`.
 
 ## Anti-Spam v1
 
-Локальная политика публикации ограничивает новые, established и restricted издатели по
-частоте публикаций, активным продуктам, обновлениям и повторной публикации rejected
-контента. Параметры находятся в `config/anti-spam-v1.json` и могут быть изменены локально.
-Tier повышается только при независимых подтверждениях и чистой истории, а не по возрасту
-или количеству публикаций. Confirmed incidents ограничивают лимиты, remediation и нормальная
-активность восстанавливают их.
+The local publication policy limits new, established, and restricted publishers by
+publication frequency, active products, updates, and republication of rejected
+content. Parameters are in `config/anti-spam-v1.json` and can be changed locally.
+A tier increases only with independent attestations and a clean history, not based on age
+or publication count. Confirmed incidents reduce limits; remediation and normal
+activity restore them.
 
-Перед публикацией Growl сравнивает content hashes, package files, metadata, title,
-description и cover. Полный дубликат и package/metadata match получают Limited Visibility,
-но не удаляются из P2P. Форк, похожее название и подтверждённая издателем связь не
-блокируются автоматически. Обновления того же продукта связываются через
+Before publication, Growl compares content hashes, package files, metadata, title,
+description, and cover. Exact duplicates and package/metadata matches receive Limited Visibility
+but are not removed from P2P. Forks, similar titles, and publisher-confirmed relationships are not
+blocked automatically. Updates to the same product are linked through
 `previous_release_id`.
 
-Локальный каталог имеет состояния Pending, Published, Limited Visibility, Quarantined,
-Rejected и Removed. Решение видно только на текущем узле и не является глобальным баном.
-Подписанные `growl.antispam-event.v1` распространяются через `/growl/verification/1` с
-дедупликацией и лимитами. NEW жалоба не наказывает издателя: incidents учитываются после
-собственного reproducible proof или двух независимых evidence groups. Одинаковые evidence
-hashes и явные trust groups не считаются независимыми источниками. Подробности —
+The local catalog has Pending, Published, Limited Visibility, Quarantined,
+Rejected, and Removed states. A decision is visible only on the current node and is not a global ban.
+Signed `growl.antispam-event.v1` events are distributed through `/growl/verification/1` with
+deduplication and limits. A NEW complaint does not punish a publisher: incidents are counted only after
+a local reproducible proof or two independent evidence groups. Identical evidence
+hashes and explicit trust groups do not count as independent sources. Details are in
 `docs/anti-spam-v1.md`.
 
-При публикации можно выбрать всю папку игры или отдельные файлы и обязательно указать
-файл запуска. Относительные пути и Unix executable-права сохраняются. После публикации
-и после проверенного P2P-скачивания Growl автоматически распаковывает пакет в управляемый
-каталог `library/<root_hash>`: небезопасные пути и symlink отклоняются. Кнопка «Играть»
-в библиотеке запускает выбранный native binary или script через Rust с активной
-пользовательской сессией; рабочим каталогом становится каталог исполняемого файла.
-Это единый штатный launcher, а не DRM: скопированные вручную файлы приложение не может
-запретить запускать вне Growl. Windows `.exe`, macOS/Linux binaries и scripts запускаются
-только в поддерживаемой ими ОС.
+During publication, you can select an entire game folder or individual files and must specify
+the launch file. Relative paths and Unix executable permissions are preserved. After publication
+and after a verified P2P download, Growl automatically extracts the package into the managed
+`library/<root_hash>` directory: unsafe paths and symlinks are rejected. The library's Play
+button launches the selected native binary or script through Rust with the active
+user session; the executable's directory becomes the working directory.
+This is a standard unified launcher, not DRM: the application cannot prevent manually copied
+files from being launched outside Growl. Windows `.exe`, macOS/Linux binaries, and scripts run
+only on an OS that supports them.
 
-## Web3-авторизация
+## Web3 Authentication
 
-- EVM: прямое подключение установленных кошельков через EIP-6963 (обнаружение и
-  выбор конкретного расширения) и EIP-1193 (`eth_requestAccounts`, `eth_chainId`,
-  `personal_sign`). `window.ethereum` используется только как legacy-fallback,
-  когда ни один провайдер не ответил через EIP-6963. WalletConnect, Reown Cloud,
-  Project ID, QR-relay и сторонняя централизованная авторизация не используются.
-- Вход по EIP-4361 (SIWE) и EIP-191 сохранён. Обычные EOA проверяются локально;
-  для развёрнутых смарт-аккаунтов Rust сам вызывает `eth_getCode` и read-only
-  ERC-1271 `isValidSignature` через RPC соответствующей сети. ERC-6492 для ещё не
-  развёрнутых аккаунтов не поддерживается.
-- Tauri использует системный WebView, который не разделяет профиль и расширения
-  обычного браузера. Если EIP-1193-провайдер реально обнаружен в WebView, вход
-  выполняется непосредственно в Growl. Иначе Growl открывает одноразовую страницу
-  на случайном loopback-адресе `127.0.0.1` в системном браузере. Страница находит
-  расширения, получает подпись и возвращает её локальному Rust-процессу. Ключи,
-  seed-фраза и сессионный токен в браузер не передаются. SIWE для такого входа
-  привязан к фактическому `127.0.0.1:<port>` origin. Сервер завершается после
-  входа, отмены или тайм-аута; Host, Origin, случайный 256-битный путь и размер
-  запросов проверяются, CORS-доступ сторонним сайтам не предоставляется.
-- TON: вход всегда открывает стандартное модальное окно TON Connect внутри Growl.
-  Пользователь выбирает мобильный кошелёк, сканирует QR-код телефоном и подтверждает
-  подключение и TON Proof в кошельке. Системный браузер, desktop-расширения,
-  WalletConnect/Reown и Project ID для TON не используются. Параллельная вторая
-  попытка отклоняется; после завершения или отмены все подписки удаляются.
-- Для QR/deep-link SDK использует стандартный `returnStrategy: back`. Возврат
-  в предыдущее приложение не является доказательством: account и TON Proof
-  независимо приходят через TON Connect transport и проходят Rust-проверку.
-  Пользовательский URL-callback Growl для передачи подписи не используется.
-- Публичный HTTPS Manifest обязателен и не заменяется локальным файлом. SDK получает
-  общий официальный реестр `https://config.ton.org/wallets-v2.json`; при ошибке
-  загрузки используется его собственный fallback-реестр. Отдельного allowlist для
-  Tonkeeper или другого производителя нет. Реестр не заменяет Manifest и не является
-  доказательством владения адресом. Для TON-входа сохранён обязательный `ton_proof`:
-  адрес, код кошелька и публичный ключ независимо сверяются через `walletStateInit`.
-  Поддерживаются стандартные wallet v1–v4 и v5r1; контракты с ротацией ключа,
-  включая WalletTg, пока отклоняются до интеграции проверки актуального on-chain getter.
-- Rust-модуль `growl-auth` проверяет подписи, домен, chain ID и одноразовый nonce.
-  Timestamp остаётся обязательной подписанной частью TON Proof, но не сравнивается с
-  часами компьютера: реальный Tonkeeper может вернуть Proof с расхождением часов около
-  11 часов. Свежесть обеспечивается случайным 256-битным payload и монотонным дедлайном
-  10 минут в процессе Growl. При открытии базы после перезапуска все незавершённые
-  challenges инвалидируются. Challenge погашается атомарно в SQLite; proof другого
-  challenge, replay и привязка уже занятого кошелька отклоняются.
-- Один профиль объединяет несколько подтверждённых EVM/TON-адресов. Для
-  каждой дополнительной привязки требуется новая подпись и активная сессия.
-- При создании счёта пользователь отдельно выбирает сеть и конкретный адрес
-  плательщика. Rust принимает только адрес, привязанный к активному профилю;
-  EVM-вход не мешает оплате через предварительно привязанный TON Mainnet.
-- Перед EVM-платежом используется уже выбранный EIP-1193-провайдер; адрес и chain
-  запрашиваются заново. Браузерный мост авторизации пока не выполняет платежи:
-  если провайдер доступен только в системном браузере, интерфейс явно сообщает
-  ограничение вместо переключения на WalletConnect или имитации транзакции.
-- Перед TON-платежом интерфейс сверяет chain и raw address подключённого
-  TON Connect-аккаунта с зафиксированным покупателем. Покупки и лицензии
-  обеих сетей собираются в общей истории профиля.
-- Профиль отображает read-only балансы ETH/USDC на Base и TON/USDT на TON.
-  Ошибки отдельных RPC или Jetton-активов показываются независимо и не скрывают
-  остальные сети. Браузерное демо использует явно обозначенные локальные значения
-  и сохраняет демо-историю в `localStorage` без имитации on-chain подтверждения.
-- В `auth.db` хранятся профиль, кошельки, настройки и только SHA-256-хеши сессионных
-  токенов. Сам активный токен находится исключительно в памяти Rust и WebView текущего
-  процесса. macOS Keychain, Windows Credential Manager, Linux Secret Service и crate
-  `keyring` не используются. После полного закрытия приложения требуется новый Proof.
-  Старый `localStorage`-токен и сохранённая прежними версиями TON Connect bridge-сессия
-  удаляются без восстановления. При смене профиля прежняя локальная сессия отзывается.
-- Ключи TON Connect bridge передаются SDK через отдельный `IStorage` в оперативной
-  памяти, а не через его стандартный `localStorage`. Автоматическая пауза bridge по
-  `visibilitychange` отключена, поэтому сворачивание окна не разрывает ожидание или
-  активное подключение. После входа удалённое отключение кошелька отзывает backend-сессию
-  и возвращает экран авторизации. Непроверенное соединение разрывается при ошибке Proof.
-- Вход не создаёт транзакцию, не требует комиссии и не запрашивает разрешение
-  на перевод средств.
+- EVM: direct connection to installed wallets through EIP-6963 (detection and
+  selection of a specific extension) and EIP-1193 (`eth_requestAccounts`, `eth_chainId`,
+  `personal_sign`). `window.ethereum` is used only as a legacy fallback
+  when no provider responds through EIP-6963. WalletConnect, Reown Cloud,
+  Project ID, QR relay, and third-party centralized authentication are not used.
+- EIP-4361 (SIWE) and EIP-191 login is preserved. Regular EOAs are verified locally;
+  for deployed smart accounts, Rust calls `eth_getCode` and the read-only
+  ERC-1271 `isValidSignature` through the corresponding network's RPC. ERC-6492 for
+  accounts not yet deployed is not supported.
+- Tauri uses the system WebView, which does not share the profile and extensions
+  of a regular browser. If an EIP-1193 provider is actually detected in the WebView, login
+  occurs directly in Growl. Otherwise, Growl opens a one-time page
+  at a random loopback address on `127.0.0.1` in the system browser. The page finds
+  extensions, obtains a signature, and returns it to the local Rust process. Keys,
+  seed phrases, and session tokens are not passed to the browser. SIWE for this login
+  is bound to the actual `127.0.0.1:<port>` origin. The server stops after
+  login, cancellation, or timeout; Host, Origin, the random 256-bit path, and request
+  sizes are validated, and third-party sites receive no CORS access.
+- TON: login always opens the standard TON Connect modal inside Growl.
+  The user selects a mobile wallet, scans the QR code with a phone, and confirms
+  the connection and TON Proof in the wallet. The system browser, desktop extensions,
+  WalletConnect/Reown, and Project ID are not used for TON. A concurrent second
+  attempt is rejected; all subscriptions are removed after completion or cancellation.
+- For QR/deep links, the SDK uses the standard `returnStrategy: back`. Returning
+  to the previous application is not proof: the account and TON Proof
+  independently arrive through TON Connect transport and pass Rust verification.
+  No custom Growl URL callback is used to transfer the signature.
+- A public HTTPS Manifest is mandatory and cannot be replaced by a local file. The SDK receives
+  the shared official registry at `https://config.ton.org/wallets-v2.json`; if it fails to load,
+  the SDK's own fallback registry is used. There is no separate allowlist for
+  Tonkeeper or any other vendor. The registry does not replace the Manifest and is not
+  proof of address ownership. TON login retains mandatory `ton_proof`:
+  the address, wallet code, and public key are independently checked against `walletStateInit`.
+  Standard wallet v1–v4 and v5r1 are supported; contracts with key rotation,
+  including WalletTg, are currently rejected until verification of the current on-chain getter is integrated.
+- The Rust `growl-auth` module verifies signatures, domain, chain ID, and one-time nonce.
+  Timestamp remains a mandatory signed part of TON Proof but is not compared with the
+  computer clock: a real Tonkeeper may return a Proof with a clock difference of about
+  11 hours. Freshness is provided by a random 256-bit payload and a monotonic 10-minute
+  deadline in the Growl process. When the database opens after a restart, all incomplete
+  challenges are invalidated. Challenge redemption is atomic in SQLite; a proof from another
+  challenge, a replay, and linking an already assigned wallet are rejected.
+- One profile combines multiple verified EVM/TON addresses.
+  Each additional link requires a new signature and an active session.
+- When creating a purchase, the user separately selects the network and specific payer
+  address. Rust accepts only an address linked to the active profile;
+  EVM login does not prevent payment through a previously linked TON Mainnet address.
+- Before an EVM payment, the already selected EIP-1193 provider is used; the address and chain
+  are requested again. The browser authentication bridge does not yet make payments:
+  if the provider is available only in the system browser, the interface explicitly reports
+  the limitation instead of switching to WalletConnect or simulating a transaction.
+- Before a TON payment, the interface checks the chain and raw address of the connected
+  TON Connect account against the fixed buyer. Purchases and licenses from
+  both networks appear in a shared profile history.
+- The profile displays read-only ETH/USDC balances on Base and TON/USDT balances on TON.
+  Errors from individual RPC endpoints or Jetton assets are shown independently and do not hide
+  other networks. The browser demo uses explicitly marked local values
+  and stores demo history in `localStorage` without simulating on-chain confirmation.
+- `auth.db` stores the profile, wallets, settings, and only SHA-256 hashes of session
+  tokens. The active token itself exists exclusively in the memory of the current Rust and WebView
+  process. macOS Keychain, Windows Credential Manager, Linux Secret Service, and the
+  `keyring` crate are not used. A new Proof is required after the application closes completely.
+  The old `localStorage` token and the TON Connect bridge session saved by previous versions
+  are deleted without restoration. Switching profiles revokes the previous local session.
+- TON Connect bridge keys are passed to the SDK through a separate in-memory `IStorage`,
+  not its standard `localStorage`. Automatic bridge pausing on
+  `visibilitychange` is disabled, so minimizing the window does not interrupt waiting or an
+  active connection. After login, a remote wallet disconnection revokes the backend session
+  and returns the authentication screen. An unverified connection is dropped on a Proof error.
+- Login creates no transaction, requires no fee, and requests no permission
+  to transfer funds.
 
-### Поддержка EVM-кошельков
+### EVM Wallet Support
 
-| Кошелёк | Прямое подключение | Протокол | В Tauri | Внешняя инфраструктура | Оставшиеся ограничения |
+| Wallet | Direct connection | Protocol | In Tauri | External infrastructure | Remaining limitations |
 | --- | --- | --- | --- | --- | --- |
-| MetaMask | Да | EIP-6963 + EIP-1193, SIWE / `personal_sign`; ERC-1271 для смарт-аккаунтов | Непосредственно, если провайдер есть в WebView; иначе через локальный system-browser fallback | Не нужна для подключения и EOA. Для ERC-1271 нужен RPC соответствующей сети | Расширение должно быть установлено и разблокировано в браузере; мобильный QR-сценарий не поддерживается |
-| Rabby | Да | EIP-6963 + EIP-1193, SIWE / `personal_sign`; ERC-1271 для смарт-аккаунтов | Непосредственно, если провайдер есть в WebView; иначе через локальный system-browser fallback | Не нужна для подключения и EOA. Для ERC-1271 нужен RPC соответствующей сети | То же; при нескольких расширениях пользователь явно выбирает Rabby |
+| MetaMask | Yes | EIP-6963 + EIP-1193, SIWE / `personal_sign`; ERC-1271 for smart accounts | Directly if a provider exists in WebView; otherwise through the local system-browser fallback | Not required for connection and EOAs. ERC-1271 requires an RPC endpoint for the corresponding network | The extension must be installed and unlocked in the browser; the mobile QR flow is not supported |
+| Rabby | Yes | EIP-6963 + EIP-1193, SIWE / `personal_sign`; ERC-1271 for smart accounts | Directly if a provider exists in WebView; otherwise through the local system-browser fallback | Not required for connection and EOAs. ERC-1271 requires an RPC endpoint for the corresponding network | Same; with multiple extensions, the user explicitly selects Rabby |
 
-Другие установленные кошельки с корректным EIP-6963/EIP-1193 проходят тот же путь
-без отдельного списка разрешённых RDNS. Метаданные расширения считаются только
-самозаявленными: они используются для выбора, а не для доказательства владения —
-его даёт только проверенная подпись. Наличие `window.ethereum` не выдумывается и
-не считается гарантией совместимости. Неподдерживаемый chain ID отклоняется до
-подписи. Поддерживаются Ethereum, Polygon, BSC, Base, Arbitrum и Optimism.
+Other installed wallets with valid EIP-6963/EIP-1193 support follow the same path
+without a separate allowlist of RDNS values. Extension metadata is considered
+self-declared: it is used for selection, not as proof of ownership—
+only a verified signature provides that proof. The presence of `window.ethereum` is neither fabricated
+nor treated as a compatibility guarantee. An unsupported chain ID is rejected before
+signing. Ethereum, Polygon, BSC, Base, Arbitrum, and Optimism are supported.
 
-Для EVM-входа регистрация и переменная Project ID не нужны.
-`VITE_APP_URL=https://rraawwrr67.github.io/growl-ton-assets`, canonical URL
-манифеста и RPC Base имеют публичные defaults; `GROWL_AUTH_DOMAIN=rraawwrr67.github.io`
-и `GROWL_AUTH_URI=https://rraawwrr67.github.io/growl-ton-assets` необязательны
-при использовании того же origin.
+EVM login requires neither registration nor a Project ID variable.
+`VITE_APP_URL=https://rraawwrr67.github.io/growl-ton-assets`, the canonical manifest
+URL, and the Base RPC have public defaults; `GROWL_AUTH_DOMAIN=rraawwrr67.github.io`
+and `GROWL_AUTH_URI=https://rraawwrr67.github.io/growl-ton-assets` are optional
+when using the same origin.
 
-Для TON-входа по умолчанию используются опубликованные на GitHub Pages
-`public/tonconnect-manifest.json` и `public/icon_180x180_transparent.png` из
-`rraawwrr67/growl-ton-assets`. Оба файла доступны кошелькам по HTTPS и разрешают
-cross-origin загрузку. При другом публичном origin синхронно измените
-`VITE_APP_URL`, `VITE_TON_MANIFEST_URL`, `GROWL_AUTH_DOMAIN` и `GROWL_AUTH_URI`,
-затем пересоберите приложение. Недоступный манифест не заменяется
-демо-авторизацией в Tauri.
+TON login uses the `public/tonconnect-manifest.json` and
+`public/icon_180x180_transparent.png` files published through GitHub Pages in
+`rraawwrr67/growl-ton-assets` by default. Both files are available to wallets over HTTPS and permit
+cross-origin loading. For a different public origin, change
+`VITE_APP_URL`, `VITE_TON_MANIFEST_URL`, `GROWL_AUTH_DOMAIN`, and `GROWL_AUTH_URI`
+together, then rebuild the application. An unavailable manifest is not replaced by
+demo authentication in Tauri.
 
-### Поддержка TON-кошельков
+### TON Wallet Support
 
-Growl использует единый QR/deep-link сценарий TON Connect и не выбирает основной
-кошелёк. Кошелёк должен поддерживать TON Proof и использовать один из поддерживаемых
-Rust-верификатором форматов `walletStateInit`. Наличие кошелька в реестре само по себе
-не означает проверенную совместимость: для этого требуется реальный цикл на телефоне
-с подтверждением Proof и автоматическим входом.
+Growl uses a single TON Connect QR/deep-link flow and does not select a preferred
+wallet. The wallet must support TON Proof and use one of the `walletStateInit` formats
+supported by the Rust verifier. Presence in the registry alone does not imply verified
+compatibility: that requires a real phone cycle with Proof confirmation and automatic login.
 
-| Кошелёк | Сценарий подключения | Протокол | В Tauri | Внешняя инфраструктура | Статус совместимости |
+| Wallet | Connection flow | Protocol | In Tauri | External infrastructure | Compatibility status |
 | --- | --- | --- | --- | --- | --- |
-| Tonkeeper на телефоне | QR-код или deep-link из общего модального окна | TON Connect + TON Proof | Модальное окно внутри Growl, системный браузер не открывается | Публичный HTTPS Manifest и стандартный TON Connect bridge | Полный ручной цикл в RAM-версии проверен с включённым VPN: Proof принят Rust, вход автоматический |
-| Tonhub на телефоне | То же | TON Connect + TON Proof | То же | То же | Полный ручной цикл в RAM-версии проверен с включённым VPN: вход автоматический |
-| MyTonWallet на телефоне | То же | TON Connect + TON Proof | То же | То же | Ручной end-to-end вход не выполнялся |
-| Другие мобильные TON Connect-кошельки | Общий официальный реестр в модальном окне | TON Connect; вход завершается только при действительном TON Proof | Тот же путь, без wallet-specific SDK | Без WalletConnect/Reown и Project ID; Manifest обязателен | Не заявляются проверенными до реального прогона; нестандартный StateInit может быть отклонён |
+| Tonkeeper on a phone | QR code or deep link from the shared modal | TON Connect + TON Proof | Modal inside Growl; the system browser is not opened | Public HTTPS Manifest and standard TON Connect bridge | Full manual cycle in the RAM version verified with VPN enabled: Proof accepted by Rust, automatic login |
+| Tonhub on a phone | Same | TON Connect + TON Proof | Same | Same | Full manual cycle in the RAM version verified with VPN enabled: automatic login |
+| MyTonWallet on a phone | Same | TON Connect + TON Proof | Same | Same | Manual end-to-end login has not been performed |
+| Other mobile TON Connect wallets | Shared official registry in the modal | TON Connect; login completes only with a valid TON Proof | Same path, without wallet-specific SDKs | No WalletConnect/Reown or Project ID; Manifest required | Not claimed as verified until a real run; non-standard StateInit may be rejected |
 
-EOA входит во все поддерживаемые EVM-сети без RPC. ERC-1271 на Base использует
-`GROWL_EVM_RPC_URL` (по умолчанию `https://mainnet.base.org`); RPC для смарт-аккаунтов
-в других поддерживаемых EVM-сетях задаются JSON-объектом `GROWL_AUTH_EVM_RPCS`.
-Это backend-переменные процесса, их нельзя переименовывать в `VITE_*` и помещать в
-frontend. Тестовая валюта предыдущих этапов остаётся отдельной от Web3-входа.
+EOAs can log in on all supported EVM networks without RPC. ERC-1271 on Base uses
+`GROWL_EVM_RPC_URL` (default: `https://mainnet.base.org`); RPC endpoints for smart accounts
+on other supported EVM networks are configured as a JSON object in `GROWL_AUTH_EVM_RPCS`.
+These are backend process variables and must not be renamed to `VITE_*` or placed in
+the frontend. The previous stages' test currency remains separate from Web3 login.
 
-## Этап 4: бонусы и рейтинг сидеров
+## Stage 4: Seeder Bonuses and Ratings
 
-- Подтверждённая передача приносит 1 бонус за 1 МиБ и 1 очко репутации
-  за 16 МиБ; неполные пороги накапливаются внутри UTC-суток.
-- Ограничения против накруток: до 100 бонусов и 25 очков репутации в
-  сутки, до 1 ГиБ в сутки от одного скачавшего одному сидеру.
-- Начисления выполняются только для Ed25519-квитанций после проверки
-  подписи, peer id, свежести, SHA-256 и точной длины чанка. Повторная
-  квитанция не создаёт повторного начисления.
-- SQLite хранит общий и дневной счётчики, баланс, репутацию и журнал
-  начислений атомарно с квитанциями. Рейтинг локальный: узел учитывает
-  как полученные, так и самостоятельно выданные подтверждения.
-- При равном доступе сидеры с большей репутацией выбираются первыми;
-  новые участники остаются в списке кандидатов.
-- React-приложение показывает профиль, бонусный баланс, репутацию,
-  место в рейтинге и дневную статистику.
+- A confirmed transfer earns 1 bonus per 1 MiB and 1 reputation point
+  per 16 MiB; partial thresholds accumulate within a UTC day.
+- Anti-abuse limits: up to 100 bonuses and 25 reputation points
+  per day, and up to 1 GiB per day from one downloader to one seeder.
+- Rewards are granted only for Ed25519 receipts after verifying the
+  signature, peer ID, freshness, SHA-256, and exact chunk length. A duplicate
+  receipt does not generate another reward.
+- SQLite stores total and daily counters, balance, reputation, and the reward
+  ledger atomically with receipts. The rating is local: a node considers both
+  received and self-issued attestations.
+- With equal availability, seeders with higher reputation are selected first;
+  new participants remain in the candidate list.
+- The React app displays the profile, bonus balance, reputation,
+  leaderboard position, and daily statistics.
 
 ```sh
-growl rating                 # свой профиль и локальный рейтинг
-growl rating --limit 50     # первые 50 сидеров
+growl rating                 # your profile and local rating
+growl rating --limit 50     # top 50 seeders
 ```
 
-## Этап 3: версии и обновления
+## Stage 3: Versions and Updates
 
-- FastCDC (content-defined chunking): границы чанков определяются
-  содержимым, поэтому точечная правка меняет лишь несколько чанков.
-- Манифест v2: `algo`, `product`, `content_version`, длины чанков.
-- Локальный индекс чанков (`chunk_locations`): при скачивании чанки,
-  уже имеющиеся в любых полных локальных файлах, переиспользуются
-  без сети (с обязательной повторной проверкой SHA-256).
-- Публикация релиза: `growl publish game.bin --product game --version 2`
-- Квитанции этапа 2 показывают фактический сетевой трафик обновления.
+- FastCDC (content-defined chunking): chunk boundaries are determined by
+  content, so a small edit changes only a few chunks.
+- Manifest v2: `algo`, `product`, `content_version`, and chunk lengths.
+- Local chunk index (`chunk_locations`): during download, chunks
+  already present in any complete local files are reused
+  without networking (with mandatory SHA-256 verification).
+- Release publication: `growl publish game.bin --product game --version 2`
+- Stage 2 receipts show the update's actual network traffic.
 
-Измерено на тесте: файл 20 МБ, патч 1 МБ в середине → скачано
-1,21 МБ (17 из 281 чанка), остальное собрано из локальных данных.
+Measured in a test: a 20 MB file with a 1 MB patch in the middle →
+1.21 MB downloaded (17 of 281 chunks); the rest was assembled from local data.
 
-## Этап 2: учёт передач и тестовая экономика
+## Stage 2: Transfer Accounting and Test Economics
 
-- Каждый узел имеет постоянную Ed25519-идентичность (`identity.key`).
-- Скачавший проверяет чанк (SHA-256) и подписывает **квитанцию**:
-  seeder, downloader, chunk hash, байты, timestamp + подпись Ed25519.
-- Квитанции защищены от подделки (подпись), переприсвоения (peer id
-  внутри подписи) и «мусорных» данных (chunk hash сверяется с манифестом).
-- Покупка: 90 % автору сразу, 10 % — пул распределения.
-- `settle`: пул делится между сидерами пропорционально подтверждённым
-  байтам; остаток округления остаётся в пуле — бюджет не превышается.
+- Each node has a persistent Ed25519 identity (`identity.key`).
+- The downloader verifies the chunk (SHA-256) and signs a **receipt**:
+  seeder, downloader, chunk hash, bytes, timestamp + Ed25519 signature.
+- Receipts are protected against forgery (signature), reassignment (peer ID
+  inside the signature), and garbage data (chunk hash checked against the manifest).
+- Purchase: 90% immediately to the author, 10% to the distribution pool.
+- `settle`: the pool is divided among seeders in proportion to confirmed
+  bytes; the rounding remainder stays in the pool—the budget is never exceeded.
 
 ```sh
 growl faucet --amount 1000 --account tester
 growl buy <root_hash> --price 100 --buyer tester --author author
-growl ledger <root_hash>     # квитанции
-growl settle <root_hash>     # распределить пул
+growl ledger <root_hash>     # receipts
+growl settle <root_hash>     # distribute the pool
 growl balance
 ```
 
-## Статус этапа 1
+## Stage 1 Status
 
-- [x] Разделение файла на части + SHA-256 каждой части
-- [x] Манифест (JSON) с частями и Merkle root
-- [x] Merkle inclusion proofs (проверка чанка без всего файла)
-- [x] SQLite: состояние скачивания, возобновление после перезапуска
+- [x] File splitting + SHA-256 of each part
+- [x] Manifest (JSON) with parts and Merkle root
+- [x] Merkle inclusion proofs (chunk verification without the full file)
+- [x] SQLite: download state, resume after restart
 - [x] CLI: publish / list / info / verify / seed / download
-- [x] libp2p: TCP + Noise + Yamux + mDNS, обнаружение пиров
-- [x] Протокол обмена: запрос манифеста и чанков (request-response, JSON)
-- [x] Параллельное скачивание с нескольких сидеров (16 запросов в полёте)
-- [x] Tauri-оболочка поверх `app/` (GUI: публикация, скачивание, прогресс, пиры)
-- [x] Kademlia DHT: provider-записи, bootstrap-ноды, работа без mDNS
-- [x] identify: обмен адресами для DHT
-- [x] NAT traversal: AutoNAT + DCUtR + Circuit Relay v2 (нужен публичный relay-узел)
-- [ ] QUIC-транспорт
-- [ ] Бинарный формат чанков вместо hex-in-JSON (убрать 2× overhead)
+- [x] libp2p: TCP + Noise + Yamux + mDNS, peer discovery
+- [x] Exchange protocol: manifest and chunk requests (request-response, JSON)
+- [x] Parallel downloads from multiple seeders (16 requests in flight)
+- [x] Tauri shell over `app/` (GUI: publication, download, progress, peers)
+- [x] Kademlia DHT: provider records, bootstrap nodes, operation without mDNS
+- [x] identify: address exchange for DHT
+- [x] NAT traversal: AutoNAT + DCUtR + Circuit Relay v2 (public relay node required)
+- [ ] QUIC transport
+- [ ] Binary chunk format instead of hex-in-JSON (remove 2× overhead)
 
-## DHT и bootstrap
+## DHT and Bootstrap
 
-Сидеры публикуют в DHT provider-записи по root hash; скачивающие
-резолвят их через `get_providers`. mDNS можно отключить (`--no-mdns`)
-для чистой DHT-работы; для выхода в интернет укажите bootstrap-узел:
+Seeders publish provider records to DHT by root hash; downloaders
+resolve them through `get_providers`. mDNS can be disabled (`--no-mdns`)
+for pure DHT operation; specify a bootstrap node for Internet access:
 
 ```sh
 growl seed --bootstrap "/ip4/<ip>/tcp/4001/p2p/<PeerId>"
 ```
 
-## NAT traversal и отдельный Relay
+## NAT Traversal and a Dedicated Relay
 
-Запустите Circuit Relay v2 на публичном сервере с открытым TCP-портом. Relay
-имеет собственную identity и не открывает хранилище пользовательских файлов:
+Run Circuit Relay v2 on a public server with an open TCP port. The Relay
+has its own identity and does not expose user file storage:
 
 ```sh
 cargo build --release --bin growl-relay
@@ -589,9 +590,9 @@ cargo build --release --bin growl-relay
   --bootstrap "/ip4/<bootstrap-ip>/tcp/4002/p2p/<BootstrapPeerId>"
 ```
 
-`--bootstrap` необязателен и может повторяться. После входа в DHT клиенты сами
-найдут Relay через Identify. Для ручного сценария или изолированного теста можно
-передать полный адрес обоим узлам через `--relay`; тот же адрес служит bootstrap:
+`--bootstrap` is optional and repeatable. After joining the DHT, clients
+find the Relay themselves through Identify. For a manual scenario or isolated test,
+you can pass the full address to both nodes with `--relay`; the same address serves as bootstrap:
 
 ```sh
 RELAY="/ip4/<public-ip>/tcp/4001/p2p/<RelayPeerId>"
@@ -603,23 +604,23 @@ growl --data-dir ./node-b download <root_hash> \
   --relay "$RELAY" --bootstrap "$RELAY" --output ./copy.bin
 ```
 
-Каждый узел запрашивает reservation и публикует адрес с `/p2p-circuit`.
-AutoNAT определяет публичную достижимость, а DCUtR пытается перейти на прямое
-соединение. Если hole punching не удался, relayed-соединение сохраняется как
-резервный маршрут. Успешную reservation на localhost стоит проверять отдельно;
-для проверки самого hole punching нужны два узла за разными NAT и публичный relay.
+Each node requests a reservation and publishes an address with `/p2p-circuit`.
+AutoNAT determines public reachability, and DCUtR attempts to switch to a direct
+connection. If hole punching fails, the relayed connection remains as a
+fallback route. A successful reservation on localhost should be tested separately;
+testing hole punching itself requires two nodes behind different NATs and a public relay.
 
-По умолчанию Relay ограничен 64 reservations, 16 одновременными circuits,
-2 circuits на Peer ID, 5 минутами и 16 МиБ на circuit. Лимиты можно изменить
-флагами `growl-relay --help`. В libp2p также включены per-peer/per-IP rate limits.
-Обычные узлы ограничивают число соединений и потоков, размеры сообщений, очередь
-запросов, тайм-ауты и частоту входящих запросов от одного Peer ID.
+By default, the Relay is limited to 64 reservations, 16 simultaneous circuits,
+2 circuits per Peer ID, 5 minutes, and 16 MiB per circuit. Limits can be changed with
+the flags listed by `growl-relay --help`. libp2p also enables per-peer/per-IP rate limits.
+Regular nodes limit connection and stream counts, message sizes, request
+queues, timeouts, and the rate of incoming requests from one Peer ID.
 
-На сервере запускайте процесс от отдельного непривилегированного пользователя,
-откройте firewall только для выбранного TCP-порта и не помещайте рядом пользовательские
-файлы или ключи кошельков.
+Run the process on a server as a separate unprivileged user,
+open the firewall only for the selected TCP port, and do not place user
+files or wallet keys nearby.
 
-## Десктоп-приложение
+## Desktop Application
 
 ```sh
 cd app
@@ -627,17 +628,17 @@ npm install
 npm run tauri dev
 ```
 
-Приложение при старте поднимает P2P-узел: всё опубликованное раздаётся
-автоматически. Скачивание — по root hash из поля ввода. Состояние узла
-лежит в системном app-data каталоге (`com.growl.app`).
+The application starts a P2P node at launch: all published content is seeded
+automatically. Downloads use the root hash from the input field. Node state
+is stored in the system app-data directory (`com.growl.app`).
 
-## P2P-тест на одной машине
+## Single-Machine P2P Test
 
 ```sh
-# Узел A
+# Node A
 growl --data-dir ./node-a publish ./big.bin
 growl --data-dir ./node-a seed
 
-# Узел B (другой терминал)
+# Node B (another terminal)
 growl --data-dir ./node-b download <root_hash> --output ./copy.bin
 ```
