@@ -39,6 +39,95 @@ CREATE TABLE IF NOT EXISTS game_installations (
     installed_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+CREATE TABLE IF NOT EXISTS verification_reports (
+    report_id       TEXT PRIMARY KEY,
+    root_hash       TEXT NOT NULL,
+    release_id      TEXT,
+    publisher_id    TEXT,
+    manifest_hash   TEXT NOT NULL,
+    check_type      TEXT NOT NULL,
+    verifier_id     TEXT NOT NULL,
+    tool_name       TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    checked_at_ms   INTEGER NOT NULL,
+    report_json     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_verification_subject
+    ON verification_reports(root_hash, manifest_hash, checked_at_ms DESC);
+
+CREATE TABLE IF NOT EXISTS game_quarantine (
+    root_hash       TEXT PRIMARY KEY REFERENCES files(root_hash) ON DELETE CASCADE,
+    reason          TEXT NOT NULL,
+    quarantined_at_ms INTEGER NOT NULL,
+    quarantine_path TEXT
+);
+
+CREATE TABLE IF NOT EXISTS verifier_key_events (
+    event_id        TEXT PRIMARY KEY,
+    verifier_id     TEXT NOT NULL,
+    key_epoch       INTEGER NOT NULL,
+    kind            TEXT NOT NULL,
+    old_public_key  TEXT NOT NULL,
+    created_at_ms   INTEGER NOT NULL,
+    event_json      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_verifier_events
+    ON verifier_key_events(verifier_id, key_epoch DESC);
+
+CREATE TABLE IF NOT EXISTS verification_trust (
+    verifier_id     TEXT PRIMARY KEY,
+    trust           TEXT NOT NULL CHECK (trust IN ('trusted', 'blocked')),
+    group_name      TEXT,
+    updated_at_ms   INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS verification_preferences (
+    key             TEXT PRIMARY KEY,
+    value           TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS verification_feedback (
+    report_id       TEXT PRIMARY KEY,
+    verifier_id     TEXT NOT NULL,
+    outcome         TEXT NOT NULL CHECK (outcome IN ('correct', 'incorrect')),
+    updated_at_ms   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_verification_feedback_verifier
+    ON verification_feedback(verifier_id);
+
+CREATE TABLE IF NOT EXISTS antispam_events (
+    event_id        TEXT PRIMARY KEY,
+    event_type      TEXT NOT NULL,
+    subject_id      TEXT NOT NULL,
+    actor_id        TEXT NOT NULL,
+    related_release_id TEXT,
+    reason_code     TEXT NOT NULL,
+    complaint_id    TEXT,
+    status          TEXT,
+    timestamp_ms    INTEGER NOT NULL,
+    event_json      TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_antispam_subject
+    ON antispam_events(subject_id, timestamp_ms, event_id);
+CREATE INDEX IF NOT EXISTS idx_antispam_complaint
+    ON antispam_events(complaint_id, actor_id);
+
+CREATE TABLE IF NOT EXISTS catalog_entries (
+    root_hash       TEXT PRIMARY KEY,
+    status          TEXT NOT NULL,
+    reason          TEXT,
+    original_root_hash TEXT,
+    updated_at_ms   INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS catalog_history (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    root_hash       TEXT NOT NULL,
+    status          TEXT NOT NULL,
+    reason          TEXT,
+    original_root_hash TEXT,
+    updated_at_ms   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_catalog_history_root
+    ON catalog_history(root_hash, updated_at_ms DESC);
+
 -- Stage 2: transfer accounting and test economy.
 
 -- Signed receipts: one per (content, chunk, seeder, downloader) pair.

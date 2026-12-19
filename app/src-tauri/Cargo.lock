@@ -105,6 +105,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "argon2"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c3610892ee6e0cbce8ae2700349fcf8f98adb0dbfbee85aec3c9179d29cc072"
+dependencies = [
+ "base64ct",
+ "blake2",
+ "cpufeatures 0.2.17",
+ "password-hash",
+]
+
+[[package]]
 name = "arrayref"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1408,6 +1420,7 @@ checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
 dependencies = [
  "curve25519-dalek",
  "ed25519",
+ "rand_core 0.6.4",
  "serde",
  "sha2 0.10.9",
  "subtle",
@@ -2082,16 +2095,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "growl-antispam"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "growl-core",
+ "growl-verification",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "growl-app"
 version = "0.1.0"
 dependencies = [
+ "argon2",
  "axum",
  "base64 0.22.1",
+ "chacha20poly1305",
+ "growl-antispam",
  "growl-auth",
  "growl-core",
  "growl-p2p",
  "growl-payments",
  "growl-store",
+ "growl-verification",
  "hex",
  "rand 0.8.8",
  "serde",
@@ -2103,6 +2134,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
  "zip",
 ]
 
@@ -2130,8 +2162,10 @@ dependencies = [
 name = "growl-core"
 version = "0.1.0"
 dependencies = [
+ "ed25519-dalek",
  "fastcdc",
  "hex",
+ "rand 0.8.8",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2156,10 +2190,12 @@ dependencies = [
  "async-trait",
  "cid",
  "futures",
+ "growl-antispam",
  "growl-core",
  "growl-econ",
  "growl-payments",
  "growl-store",
+ "growl-verification",
  "hex",
  "libp2p",
  "libp2p-connection-limits",
@@ -2201,12 +2237,32 @@ dependencies = [
 name = "growl-store"
 version = "0.1.0"
 dependencies = [
+ "growl-antispam",
  "growl-core",
  "growl-econ",
+ "growl-verification",
  "hex",
  "rusqlite",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "growl-verification"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "growl-core",
+ "hex",
+ "libp2p",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "wait-timeout",
+ "zip",
 ]
 
 [[package]]
@@ -6953,6 +7009,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fb067e4cbd1ff067d1df46c9194b5de0e98efd2810bbc95c5d5e5f25a3231150"
 dependencies = [
  "cc",
+ "libc",
+]
+
+[[package]]
+name = "wait-timeout"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09ac3b126d3914f9849036f826e054cbabdc8519970b8998ddaf3b5bd3c65f11"
+dependencies = [
  "libc",
 ]
 

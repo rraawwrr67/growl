@@ -39,7 +39,28 @@ import type { AuthOutcome, Web3Profile, WalletNetwork } from "./walletAuth";
 import { useLanguage, useTranslation } from "./language";
 import LanguageToggle from "./LanguageToggle";
 import PublishGameDialog from "./PublishGameDialog";
-import type { FileInfo, PublishGameInput } from "./gamePublishing";
+import GameVerificationDialog, { verificationStatusLabel } from "./GameVerificationDialog";
+import VerificationSettingsDialog from "./VerificationSettingsDialog";
+import AntiSpamDialog from "./AntiSpamDialog";
+import type {
+  FileInfo,
+  PublishGameInput,
+  ReleaseCandidate,
+  TrustMode,
+  VerifierNodeConfig,
+  VerifierSettingsSnapshot,
+  VerifierStatus,
+  VerificationReport,
+  VerificationSummary,
+  AntiSpamConfig,
+  AntiSpamEvent,
+  CatalogEntry,
+  ComplaintStatus,
+  LimitDecision,
+  ProductRelation,
+  PublisherHistory,
+  ReasonCode,
+} from "./gamePublishing";
 
 const PaymentsView = lazy(() => import("./PaymentsView"));
 
@@ -57,6 +78,8 @@ interface CompletionEvent {
   web3ConfirmationFailures: number;
   installed?: boolean;
   installError?: string | null;
+  signatureStatus?: "verified" | "unsigned";
+  publisherName?: string | null;
 }
 
 interface SeederProfile {
@@ -99,6 +122,33 @@ type FileFilter = "all" | "seeding" | "downloading";
 interface Backend {
   listFiles(): Promise<FileInfo[]>;
   publishGame(input: PublishGameInput): Promise<FileInfo>;
+  getAntiSpamConfig(): Promise<AntiSpamConfig>;
+  saveAntiSpamConfig(token: string, config: AntiSpamConfig): Promise<void>;
+  getAntiSpamEvents(subjectId: string): Promise<AntiSpamEvent[]>;
+  getCatalogHistory(rootHash: string): Promise<CatalogEntry[]>;
+  setCatalogRemoved(rootHash: string, token: string, removed: boolean): Promise<void>;
+  publisherLimits(product: string): Promise<LimitDecision>;
+  publisherHistory(): Promise<PublisherHistory>;
+  submitAntiSpamComplaint(rootHash: string, token: string, reasonCode: ReasonCode, text: string): Promise<AntiSpamEvent>;
+  reviewAntiSpamComplaint(complaintId: string, token: string, status: ComplaintStatus, text: string): Promise<AntiSpamEvent>;
+  disputeAntiSpamComplaint(complaintId: string, token: string, text: string): Promise<AntiSpamEvent>;
+  confirmProductRelation(rootHash: string, token: string, originalRootHash: string, relation: ProductRelation): Promise<AntiSpamEvent>;
+  confirmRemediation(complaintId: string, token: string, text: string): Promise<AntiSpamEvent>;
+  getVerifierSettings(): Promise<VerifierSettingsSnapshot>;
+  createVerifier(pseudonym: string | null, password: string): Promise<VerifierStatus>;
+  unlockVerifier(password: string): Promise<VerifierStatus>;
+  lockVerifier(): Promise<VerifierStatus>;
+  rotateVerifier(password: string): Promise<VerifierStatus>;
+  revokeVerifier(password: string): Promise<VerifierStatus>;
+  saveVerifierConfig(token: string, config: VerifierNodeConfig): Promise<void>;
+  setVerifierTrustMode(token: string, mode: TrustMode): Promise<void>;
+  setVerifierTrust(token: string, verifierId: string, trust: boolean | null, groupName: string | null): Promise<void>;
+  markVerificationFeedback(token: string, reportId: string, correct: boolean): Promise<void>;
+  verificationCandidates(): Promise<ReleaseCandidate[]>;
+  verifyReleaseCandidate(token: string, candidate: ReleaseCandidate): Promise<boolean>;
+  getVerificationReports(rootHash: string): Promise<VerificationReport[]>;
+  rescanGame(rootHash: string, token: string): Promise<VerificationSummary>;
+  quarantineGame(rootHash: string, token: string): Promise<void>;
   launchGame(rootHash: string, token: string): Promise<{ pid: number }>;
   stopGame(rootHash: string, token: string): Promise<void>;
   download(rootHash: string): Promise<void>;
@@ -110,6 +160,7 @@ interface Backend {
   faucet(): Promise<number>;
   onProgress(cb: (e: ProgressEvent) => void): void;
   onDownloadComplete(cb: (e: CompletionEvent) => void): void;
+  onDownloadError(cb: (error: string) => void): void;
   onPeerChange(cb: () => void): void;
 }
 
@@ -122,6 +173,33 @@ async function tauriBackend(): Promise<Backend> {
   return {
     listFiles: () => invoke<FileInfo[]>("list_files"),
     publishGame: (input) => invoke<FileInfo>("publish_game", { input }),
+    getAntiSpamConfig: () => invoke<AntiSpamConfig>("anti_spam_config"),
+    saveAntiSpamConfig: (token, config) => invoke<void>("save_anti_spam_config", { token, config }),
+    getAntiSpamEvents: (subjectId) => invoke<AntiSpamEvent[]>("anti_spam_events", { subjectId, afterEventId: null }),
+    getCatalogHistory: (rootHash) => invoke<CatalogEntry[]>("catalog_history", { rootHash }),
+    setCatalogRemoved: (rootHash, token, removed) => invoke<void>("set_catalog_removed", { rootHash, token, removed }),
+    publisherLimits: (product) => invoke<LimitDecision>("publisher_limits", { product }),
+    publisherHistory: () => invoke<PublisherHistory>("publisher_history"),
+    submitAntiSpamComplaint: (rootHash, token, reasonCode, text) => invoke<AntiSpamEvent>("submit_antispam_complaint", { rootHash, token, reasonCode, text }),
+    reviewAntiSpamComplaint: (complaintId, token, status, text) => invoke<AntiSpamEvent>("review_antispam_complaint", { complaintId, token, status, text }),
+    disputeAntiSpamComplaint: (complaintId, token, text) => invoke<AntiSpamEvent>("dispute_antispam_complaint", { complaintId, token, text }),
+    confirmProductRelation: (rootHash, token, originalRootHash, relation) => invoke<AntiSpamEvent>("confirm_product_relation", { rootHash, token, originalRootHash, relation }),
+    confirmRemediation: (complaintId, token, text) => invoke<AntiSpamEvent>("confirm_remediation", { complaintId, token, text }),
+    getVerifierSettings: () => invoke<VerifierSettingsSnapshot>("verifier_settings"),
+    createVerifier: (pseudonym, password) => invoke<VerifierStatus>("create_verifier", { pseudonym, password }),
+    unlockVerifier: (password) => invoke<VerifierStatus>("unlock_verifier", { password }),
+    lockVerifier: () => invoke<VerifierStatus>("lock_verifier"),
+    rotateVerifier: (password) => invoke<VerifierStatus>("rotate_verifier", { password }),
+    revokeVerifier: (password) => invoke<VerifierStatus>("revoke_verifier", { password }),
+    saveVerifierConfig: (token, config) => invoke<void>("save_verifier_config", { token, config }),
+    setVerifierTrustMode: (token, mode) => invoke<void>("set_verifier_trust_mode", { token, mode }),
+    setVerifierTrust: (token, verifierId, trust, groupName) => invoke<void>("set_verifier_trust", { token, verifierId, trust, groupName }),
+    markVerificationFeedback: (token, reportId, correct) => invoke<void>("mark_verification_feedback", { token, reportId, correct }),
+    verificationCandidates: () => invoke<ReleaseCandidate[]>("verification_candidates"),
+    verifyReleaseCandidate: (token, candidate) => invoke<boolean>("verify_release_candidate", { token, candidate }),
+    getVerificationReports: (rootHash) => invoke<VerificationReport[]>("verification_reports", { rootHash }),
+    rescanGame: (rootHash, token) => invoke<VerificationSummary>("rescan_game", { rootHash, token }),
+    quarantineGame: (rootHash, token) => invoke<void>("quarantine_game", { rootHash, token }),
     launchGame: (rootHash, token) => invoke<{ pid: number }>("launch_game", { rootHash, token }),
     stopGame: (rootHash, token) => invoke<void>("stop_game", { rootHash, token }),
     download: (rootHash) => invoke<void>("download_file", { rootHash }),
@@ -141,6 +219,9 @@ async function tauriBackend(): Promise<Backend> {
       void listen<CompletionEvent>("growl://download-complete", (e) =>
         cb(e.payload),
       );
+    },
+    onDownloadError: (cb) => {
+      void listen<string>("growl://download-error", (event) => cb(event.payload));
     },
     onPeerChange: (cb) => {
       void listen("growl://peer-discovered", cb);
@@ -255,11 +336,95 @@ const MOCK_PEERS = [
 
 let mockBalance = 950;
 
+const MOCK_VERIFIER_SETTINGS: VerifierSettingsSnapshot = {
+  status: { configured: false, unlocked: false, revoked: false, profile: null },
+  config: {
+    enabled: false,
+    automatic: false,
+    maxCpuPercent: 50,
+    maxRamMb: 2048,
+    maxDiskBytes: 20 * 1024 * 1024 * 1024,
+    maxNetworkBytesPerSecond: 4 * 1024 * 1024,
+    maxGameBytes: 2 * 1024 * 1024 * 1024,
+    maxConcurrent: 1,
+  },
+  trustMode: "ALL",
+  trust: [],
+  history: [],
+};
+
+const MOCK_ANTISPAM_CONFIG: AntiSpamConfig = {
+  schemaVersion: 1,
+  publicationWindowMs: 604800000,
+  updateWindowMs: 86400000,
+  newTier: { maxPublications: 3, maxActive: 5, maxUpdates: 3, republishCooldownMs: 86400000 },
+  establishedTier: { maxPublications: 20, maxActive: 50, maxUpdates: 20, republishCooldownMs: 3600000 },
+  restrictedTier: { maxPublications: 1, maxActive: 2, maxUpdates: 1, republishCooldownMs: 259200000 },
+  establishedMinIndependentGroups: 2,
+  establishedMinCleanReleases: 3,
+  restoreNormalActivityMs: 2592000000,
+  duplicatePackageThreshold: 0.95,
+  duplicateMetadataThreshold: 0.9,
+  similarTitleThreshold: 0.88,
+  similarDescriptionThreshold: 0.8,
+  maxEventBytes: 65536,
+  maxEventsPerResponse: 64,
+  maxEventsPerActor: 8,
+  complaintGroupWindowMs: 604800000,
+  maxComplaintsPerGroupWindow: 1,
+};
+
 function mockBackend(): Backend {
   return {
     listFiles: async () => MOCK_FILES.map((file) => ({ ...file })),
     publishGame: async () => {
       throw new Error("Game publication requires the desktop app");
+    },
+    getAntiSpamConfig: async () => MOCK_ANTISPAM_CONFIG,
+    saveAntiSpamConfig: async () => {},
+    getAntiSpamEvents: async () => [],
+    getCatalogHistory: async () => [],
+    setCatalogRemoved: async () => {},
+    publisherLimits: async () => ({
+      allowed: true,
+      tier: "NEW",
+      reason: null,
+      retryAfterMs: null,
+      publicationsRemaining: 3,
+      activeRemaining: 5,
+      updatesRemaining: 3,
+    }),
+    publisherHistory: async () => ({
+      independentGroups: 0,
+      cleanReleases: 0,
+      confirmedIncidents: 0,
+      remediatedIncidents: 0,
+      lastRemediationMs: null,
+      lastNormalActivityMs: null,
+    }),
+    submitAntiSpamComplaint: async () => { throw new Error("Anti-spam requires the desktop app"); },
+    reviewAntiSpamComplaint: async () => { throw new Error("Anti-spam requires the desktop app"); },
+    disputeAntiSpamComplaint: async () => { throw new Error("Anti-spam requires the desktop app"); },
+    confirmProductRelation: async () => { throw new Error("Anti-spam requires the desktop app"); },
+    confirmRemediation: async () => { throw new Error("Anti-spam requires the desktop app"); },
+    getVerifierSettings: async () => MOCK_VERIFIER_SETTINGS,
+    createVerifier: async () => { throw new Error("Verifier identity requires the desktop app"); },
+    unlockVerifier: async () => { throw new Error("Verifier identity requires the desktop app"); },
+    lockVerifier: async () => MOCK_VERIFIER_SETTINGS.status,
+    rotateVerifier: async () => { throw new Error("Verifier identity requires the desktop app"); },
+    revokeVerifier: async () => { throw new Error("Verifier identity requires the desktop app"); },
+    saveVerifierConfig: async () => {},
+    setVerifierTrustMode: async () => {},
+    setVerifierTrust: async () => {},
+    markVerificationFeedback: async () => {},
+    verificationCandidates: async () => [],
+    verifyReleaseCandidate: async () => { throw new Error("Verification requires the desktop app"); },
+    getVerificationReports: async () => [],
+    rescanGame: async () => {
+      throw new Error("Game verification requires the desktop app");
+    },
+    quarantineGame: async () => {
+      throw new Error("Quarantine requires the desktop app");
     },
     launchGame: async () => {
       throw new Error("Games can only be launched in the desktop app");
@@ -292,6 +457,7 @@ function mockBackend(): Backend {
     },
     onProgress: () => {},
     onDownloadComplete: () => {},
+    onDownloadError: () => {},
     onPeerChange: () => {},
   };
 }
@@ -416,7 +582,7 @@ function Sidebar({
       </button>
       <div className="sidebar-foot">
         <ShieldCheck size={16} />
-        <span>{t("Проверенные игры и загрузки", "Verified games and downloads")}</span>
+        <span>{t("Проверка подписей и целостности", "Signature and integrity checks")}</span>
       </div>
     </aside>
   );
@@ -462,6 +628,13 @@ function FileRow({
         <div className="file-subtitle">
           <span>{formatSize(file.size)}</span>
           <span title={file.rootHash}>{file.rootHash.slice(0, 12)}…</span>
+          <span title={file.publisherId ?? undefined}>
+            {file.signatureStatus === "verified"
+              ? file.publisherName
+              : file.signatureStatus === "invalid"
+                ? t("Недействительная подпись", "Invalid signature")
+                : t("Без подписи издателя", "No publisher signature")}
+          </span>
         </div>
         <div className="file-progress" aria-label={t(`Готово ${progress}%`, `${progress}% complete`)}>
           <span style={{ transform: `scaleX(${progress / 100})` }} />
@@ -522,7 +695,7 @@ function DownloadForm({
       <Link2 size={20} aria-hidden="true" />
       <div className="download-copy">
         <strong>{t("Добавить игру по root hash", "Add a game by root hash")}</strong>
-        <span>{t("Проверим манифест и начнём загрузку", "We will verify the manifest and start the download")}</span>
+        <span>{t("Проверим подпись, манифест и каждую часть файла", "We will verify the signature, manifest, and every file chunk")}</span>
       </div>
       <label className="download-input">
         <span className="sr-only">{t("Root hash игры", "Game root hash")}</span>
@@ -675,17 +848,27 @@ function StoreView({
   onDownload,
   onOpenLibrary,
   onPurchase,
+  onOpenVerification,
 }: {
   files: FileInfo[];
   query: string;
   onDownload: (rootHash: string) => void;
   onOpenLibrary: () => void;
   onPurchase: (rootHash: string) => void;
+  onOpenVerification: (rootHash: string) => void;
 }) {
   const { locale } = useLanguage();
   const t = useTranslation();
   const normalizedQuery = query.trim().toLowerCase();
-  const games = files.filter((file) => !normalizedQuery || file.name.toLowerCase().includes(normalizedQuery));
+  const games = files
+    .filter((file) => !file.catalogStatus || file.catalogStatus === "PUBLISHED" || file.catalogStatus === "LIMITED_VISIBILITY")
+    .filter((file) => !normalizedQuery || file.name.toLowerCase().includes(normalizedQuery))
+    .sort((left, right) => {
+      if (left.catalogStatus === right.catalogStatus) return 0;
+      if (left.catalogStatus === "LIMITED_VISIBILITY") return 1;
+      if (right.catalogStatus === "LIMITED_VISIBILITY") return -1;
+      return 0;
+    });
 
   return (
     <section className="store-view" aria-labelledby="store-title">
@@ -713,14 +896,34 @@ function StoreView({
                 <div className="store-game-art">
                   {artwork ? <img src={artwork} alt="" /> : <span><Gamepad2 size={34} /></span>}
                   <span className={downloading ? "store-game-state downloading" : "store-game-state"}>
-                    {downloading ? t(`${progress}% загружено`, `${progress}% downloaded`) : t("Проверено сетью", "Network verified")}
+                    {downloading
+                      ? t(`${progress}% загружено`, `${progress}% downloaded`)
+                      : file.signatureStatus === "verified"
+                        ? t("Подпись проверена", "Signature verified")
+                        : file.signatureStatus === "invalid"
+                          ? t("Подпись недействительна", "Invalid signature")
+                          : t("Наследная публикация без подписи", "Legacy unsigned publication")}
                   </span>
                 </div>
                 <div className="store-game-copy">
                   <div>
                     <h2>{file.name}</h2>
-                    <p>{formatSize(file.size)} · {price ? formatUsd(price, locale) : "Growl P2P"}</p>
+                    <p title={file.publisherId ?? undefined}>{file.publisherName ? `${file.publisherName} · ` : ""}{formatSize(file.size)} · {price ? formatUsd(price, locale) : "Growl P2P"}</p>
+                    {file.catalogStatus === "LIMITED_VISIBILITY" && <p className="catalog-warning" title={file.originalRootHash ?? undefined}>{t("Ограниченная видимость", "Limited visibility")}{file.catalogReason ? `: ${file.catalogReason}` : ""}</p>}
                   </div>
+                  <button type="button" className="game-security-summary" onClick={() => onOpenVerification(file.rootHash)}>
+                    <span>
+                      <ShieldCheck size={14} />{t("Безопасность", "Security")}
+                      <strong className={`scan-status status-${(file.verification?.overall ?? "NOT_SCANNED").toLowerCase()}`}>
+                        {file.quarantined ? t("Карантин", "Quarantined") : verificationStatusLabel(file.verification?.overall, t)}
+                      </strong>
+                    </span>
+                    <small>{t("Структура", "Structure")}: {verificationStatusLabel(file.verification?.structural.status, t)} · {t("Антивирус", "Malware")}: {verificationStatusLabel(file.verification?.malware.status, t)}</small>
+                    <small>{t("Статика", "Static")}: {verificationStatusLabel(file.verification?.staticAnalysis.status, t)} · Sandbox: {verificationStatusLabel(file.verification?.sandbox.status, t)}</small>
+                    <small>{file.verification?.lastCheckedMs
+                      ? t(`Проверено: ${new Date(file.verification.lastCheckedMs).toLocaleDateString(locale)}`, `Scanned: ${new Date(file.verification.lastCheckedMs).toLocaleDateString(locale)}`)
+                      : t("Результатов проверки нет", "No verification results")}</small>
+                  </button>
                   <button
                     type="button"
                     className={downloading || price ? "primary-button" : "secondary-button"}
@@ -1234,6 +1437,16 @@ function GrowlApp({
   const [downloadHash, setDownloadHash] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [publishOpen, setPublishOpen] = useState(false);
+  const [verificationHash, setVerificationHash] = useState<string | null>(null);
+  const [verifierSettingsOpen, setVerifierSettingsOpen] = useState(false);
+  const [verifierSettings, setVerifierSettings] = useState<VerifierSettingsSnapshot | null>(null);
+  const [antiSpamHash, setAntiSpamHash] = useState<string | null>(null);
+  const [antiSpamEvents, setAntiSpamEvents] = useState<AntiSpamEvent[]>([]);
+  const [antiSpamHistory, setAntiSpamHistory] = useState<CatalogEntry[]>([]);
+  const [antiSpamConfig, setAntiSpamConfig] = useState<AntiSpamConfig | null>(null);
+  const [verificationReports, setVerificationReports] = useState<VerificationReport[]>([]);
+  const [verificationLoading, setVerificationLoading] = useState(false);
+  const [verificationBusy, setVerificationBusy] = useState(false);
   const [paymentProductHash, setPaymentProductHash] = useState<string | null>(null);
   const [activeView, setActiveView] = useState<View>("home");
   const [filter, setFilter] = useState<FileFilter>("all");
@@ -1280,7 +1493,14 @@ function GrowlApp({
           : event.installed
             ? t(" · игра установлена", " · game installed")
             : "";
-        setNotice(t(`Скачано: ${event.path.split("/").pop()} · по сети ${formatSize(event.bytesFetched)}${settlement}${installation}`, `Downloaded: ${event.path.split("/").pop()} · ${formatSize(event.bytesFetched)} over the network${settlement}${installation}`));
+        const origin = event.signatureStatus === "verified"
+          ? t(` · издатель: ${event.publisherName ?? "подпись проверена"}`, ` · publisher: ${event.publisherName ?? "signature verified"}`)
+          : t(" · наследная публикация без подписи", " · legacy unsigned publication");
+        setNotice(t(`Скачано: ${event.path.split("/").pop()} · по сети ${formatSize(event.bytesFetched)}${origin}${settlement}${installation}`, `Downloaded: ${event.path.split("/").pop()} · ${formatSize(event.bytesFetched)} over the network${origin}${settlement}${installation}`));
+        void refresh();
+      });
+      backend.onDownloadError((error) => {
+        setNotice(t(`Скачивание отклонено: ${error}`, `Download rejected: ${error}`));
         void refresh();
       });
       backend.onPeerChange(() => void refresh());
@@ -1292,6 +1512,11 @@ function GrowlApp({
       window.clearInterval(timer);
     };
   }, [refresh]);
+
+  const recommendedFiles = useMemo(
+    () => files.filter((file) => !file.catalogStatus || file.catalogStatus === "PUBLISHED"),
+    [files],
+  );
 
   const filteredFiles = useMemo(() => {
     const query = search.trim().toLowerCase();
@@ -1306,9 +1531,140 @@ function GrowlApp({
     const backend = backendRef.current;
     if (!backend) throw new Error(t("Приложение ещё загружается.", "The app is still loading."));
     const info = await backend.publishGame(input);
-    setNotice(t(`Опубликовано: ${info.name}`, `Published: ${info.name}`));
+    setNotice(t(`Опубликовано: ${info.name} · ${verificationStatusLabel(info.verification?.overall, t)}`, `Published: ${info.name} · ${verificationStatusLabel(info.verification?.overall, t)}`));
     setActiveView("store");
     await refresh();
+  };
+
+  const openVerification = async (rootHash: string) => {
+    const backend = backendRef.current;
+    if (!backend) return;
+    setVerificationHash(rootHash);
+    setVerificationReports([]);
+    setVerificationLoading(true);
+    try {
+      const reports = await backend.getVerificationReports(rootHash);
+      setVerificationReports(reports);
+    } catch (error) {
+      setNotice(t(`Не удалось загрузить отчёты: ${String(error)}`, `Could not load verification reports: ${String(error)}`));
+      setVerificationReports([]);
+    } finally {
+      setVerificationLoading(false);
+    }
+  };
+
+  const rescan = async () => {
+    const backend = backendRef.current;
+    if (!backend || !verificationHash || verificationBusy) return;
+    const rootHash = verificationHash;
+    setVerificationBusy(true);
+    try {
+      const pending = backend.rescanGame(rootHash, authToken);
+      void refresh();
+      await pending;
+      const reports = await backend.getVerificationReports(rootHash);
+      setVerificationReports(reports);
+      setNotice(t("Проверка завершена. Отчёты подписаны локальным узлом.", "Verification completed. Reports were signed by the local node."));
+      await refresh();
+    } catch (error) {
+      setNotice(t(`Ошибка повторной проверки: ${String(error)}`, `Rescan failed: ${String(error)}`));
+    } finally {
+      setVerificationBusy(false);
+    }
+  };
+
+  const quarantine = async () => {
+    const backend = backendRef.current;
+    if (!backend || !verificationHash || verificationBusy) return;
+    const file = files.find((item) => item.rootHash === verificationHash);
+    if (!file || !window.confirm(t(`Поместить «${file.name}» в карантин? Запуск и установка будут заблокированы.`, `Quarantine ${file.name}? Installation and launch will be blocked.`))) return;
+    setVerificationBusy(true);
+    try {
+      await backend.quarantineGame(verificationHash, authToken);
+      setNotice(t(`Игра помещена в карантин: ${file.name}`, `Game quarantined: ${file.name}`));
+      await refresh();
+    } catch (error) {
+      setNotice(t(`Не удалось выполнить карантин: ${String(error)}`, `Could not quarantine the game: ${String(error)}`));
+    } finally {
+      setVerificationBusy(false);
+    }
+  };
+
+  const openAntiSpam = async (rootHash: string) => {
+    const backend = backendRef.current;
+    if (!backend) return;
+    try {
+      const file = files.find((item) => item.rootHash === rootHash);
+      const [events, history, config] = await Promise.all([
+        file?.publisherId ? backend.getAntiSpamEvents(file.publisherId) : Promise.resolve([]),
+        backend.getCatalogHistory(rootHash),
+        backend.getAntiSpamConfig(),
+      ]);
+      setAntiSpamEvents(events);
+      setAntiSpamHistory(history);
+      setAntiSpamConfig(config);
+      setAntiSpamHash(rootHash);
+    } catch (error) {
+      setNotice(t(`Не удалось открыть Anti-Spam: ${String(error)}`, `Could not open Anti-Spam: ${String(error)}`));
+    }
+  };
+
+  const refreshAntiSpam = async () => {
+    const backend = backendRef.current;
+    if (!backend || !antiSpamHash) return;
+    const file = files.find((item) => item.rootHash === antiSpamHash);
+    const [events, history, config] = await Promise.all([
+      file?.publisherId ? backend.getAntiSpamEvents(file.publisherId) : Promise.resolve([]),
+      backend.getCatalogHistory(antiSpamHash),
+      backend.getAntiSpamConfig(),
+    ]);
+    setAntiSpamEvents(events);
+    setAntiSpamHistory(history);
+    setAntiSpamConfig(config);
+    await refresh();
+  };
+
+  const openVerifierSettings = async () => {
+    const backend = backendRef.current;
+    if (!backend) return;
+    try {
+      setVerifierSettings(await backend.getVerifierSettings());
+      setVerifierSettingsOpen(true);
+    } catch (error) {
+      setNotice(t(`Не удалось открыть настройки проверки: ${String(error)}`, `Could not open verification settings: ${String(error)}`));
+    }
+  };
+
+  const refreshVerifierSettings = async () => {
+    const backend = backendRef.current;
+    if (!backend) return;
+    setVerifierSettings(await backend.getVerifierSettings());
+    await refresh();
+  };
+
+  const changeVerifierTrust = async (verifierId: string, trust: boolean) => {
+    const backend = backendRef.current;
+    if (!backend) return;
+    try {
+      await backend.setVerifierTrust(authToken, verifierId, trust, null);
+      if (verificationHash) {
+        setVerificationReports(await backend.getVerificationReports(verificationHash));
+      }
+      await refresh();
+    } catch (error) {
+      setNotice(t(`Не удалось изменить доверие: ${String(error)}`, `Could not change verifier trust: ${String(error)}`));
+    }
+  };
+
+  const markReportFeedback = async (reportId: string, correct: boolean) => {
+    const backend = backendRef.current;
+    if (!backend) return;
+    try {
+      await backend.markVerificationFeedback(authToken, reportId, correct);
+      setNotice(t("Оценка отчёта сохранена локально.", "Report feedback saved locally."));
+    } catch (error) {
+      setNotice(t(`Не удалось сохранить оценку: ${String(error)}`, `Could not save report feedback: ${String(error)}`));
+    }
   };
 
   const toggleGame = async (rootHash: string) => {
@@ -1462,11 +1818,11 @@ function GrowlApp({
                 <button type="button" onClick={() => setNotice(null)} aria-label={t("Закрыть уведомление", "Close notification")}><X size={16} /></button>
               </div>
             )}
-            {activeView === "home" && <HomeView files={files} peers={peerList} profile={profile} onNavigate={setActiveView} onDownload={startDownload} />}
+            {activeView === "home" && <HomeView files={recommendedFiles} peers={peerList} profile={profile} onNavigate={setActiveView} onDownload={startDownload} />}
             {activeView === "store" && <StoreView files={files} query={search} onDownload={startDownload} onOpenLibrary={() => setActiveView("library")} onPurchase={(rootHash) => {
               setPaymentProductHash(rootHash);
               setActiveView("payments");
-            }} />}
+            }} onOpenVerification={(rootHash) => void openVerification(rootHash)} />}
             {activeView === "library" && <LibraryView files={filteredFiles} allFiles={files} peers={peerList} filter={filter} onFilter={setFilter} downloadHash={downloadHash} onDownloadHash={setDownloadHash} onDownload={startDownload} onCopy={copyHash} onOpenStore={() => setActiveView("store")} onPlay={(rootHash) => void toggleGame(rootHash)} launching={launching} />}
             {activeView === "payments" && <Suspense fallback={<div className="empty-state"><Wallet size={26} /><h3>{t("Загружаем платёжный модуль…", "Loading payment module…")}</h3></div>}><PaymentsView authToken={authToken} walletProfile={walletProfile} files={files} requestedProductHash={paymentProductHash} demo={!isTauri} onNotice={setNotice} onDownload={(rootHash, purchaseId) => void startPurchasedDownload(rootHash, purchaseId)} /></Suspense>}
             {activeView === "transfers" && <TransfersView files={files} downloadHash={downloadHash} onDownloadHash={setDownloadHash} onDownload={startDownload} onCopy={copyHash} />}
@@ -1478,6 +1834,42 @@ function GrowlApp({
       </div>
       <Navigation activeView={activeView} onChange={setActiveView} mobile />
       {publishOpen && <PublishGameDialog onClose={() => setPublishOpen(false)} onPublish={publish} />}
+      {verificationHash && files.find((file) => file.rootHash === verificationHash) && (
+        <GameVerificationDialog
+          file={files.find((file) => file.rootHash === verificationHash)!}
+          reports={verificationReports}
+          loading={verificationLoading}
+          busy={verificationBusy}
+          onClose={() => setVerificationHash(null)}
+          onRescan={() => void rescan()}
+          onQuarantine={() => void quarantine()}
+          onOpenSettings={() => void openVerifierSettings()}
+          onOpenAntiSpam={() => void openAntiSpam(verificationHash)}
+          onTrust={(verifierId, trust) => void changeVerifierTrust(verifierId, trust)}
+          onFeedback={(reportId, correct) => void markReportFeedback(reportId, correct)}
+        />
+      )}
+      {antiSpamHash && antiSpamConfig && backendRef.current && files.find((file) => file.rootHash === antiSpamHash) && (
+        <AntiSpamDialog
+          file={files.find((file) => file.rootHash === antiSpamHash)!}
+          events={antiSpamEvents}
+          history={antiSpamHistory}
+          config={antiSpamConfig}
+          api={backendRef.current}
+          token={authToken}
+          onChanged={refreshAntiSpam}
+          onClose={() => setAntiSpamHash(null)}
+        />
+      )}
+      {verifierSettingsOpen && verifierSettings && backendRef.current && (
+        <VerificationSettingsDialog
+          api={backendRef.current}
+          token={authToken}
+          snapshot={verifierSettings}
+          onChanged={refreshVerifierSettings}
+          onClose={() => setVerifierSettingsOpen(false)}
+        />
+      )}
     </div>
   );
 }

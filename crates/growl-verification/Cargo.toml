@@ -1,0 +1,22 @@
+[package]
+name = "growl-verification"
+description = "Structural, static and modular malware verification with signed reports for Growl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+growl-core.workspace = true
+libp2p.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+sha2.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zip = { version = "4", default-features = false, features = ["deflate"] }
+wait-timeout = "0.2"
+
+[dev-dependencies]
+rand.workspace = true

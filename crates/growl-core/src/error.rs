@@ -14,6 +14,9 @@ pub enum CoreError {
     #[error("invalid manifest: {0}")]
     InvalidManifest(String),
 
+    #[error("publisher verification failed: {0}")]
+    InvalidPublisher(String),
+
     #[error("chunk verification failed at index {index}: expected {expected}, got {actual}")]
     ChunkMismatch {
         index: u64,

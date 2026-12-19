@@ -54,6 +54,10 @@ pub struct ProductMetadata {
     pub manifest_cid: String,
     pub author_peer: String,
     pub published_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_id: Option<String>,
 }
 
 impl ProductMetadata {
@@ -87,6 +91,15 @@ impl ProductMetadata {
         self.author_peer.parse::<libp2p::PeerId>().map_err(|_| {
             DiscoveryError::InvalidMetadata("invalid author peer id".into())
         })?;
+        if self.publisher_id.is_some() != self.release_id.is_some() {
+            return Err(DiscoveryError::InvalidMetadata(
+                "publisher ID and release ID must be set together".into(),
+            ));
+        }
+        if let Some(release_id) = &self.release_id {
+            growl_core::hash_from_hex(release_id)
+                .map_err(|_| DiscoveryError::InvalidMetadata("invalid release ID".into()))?;
+        }
         Ok(())
     }
 }
@@ -144,6 +157,7 @@ pub async fn publish_product<C: ContentAddressedStore + ?Sized>(
             manifest_bytes,
         )
         .await?;
+    let publisher = manifest.verify_publisher()?;
     let metadata = ProductMetadata {
         schema: PRODUCT_METADATA_SCHEMA.into(),
         title: draft.title.unwrap_or_else(|| manifest.name.clone()),
@@ -155,6 +169,8 @@ pub async fn publish_product<C: ContentAddressedStore + ?Sized>(
         manifest_cid,
         author_peer: author_peer.to_string(),
         published_at_ms: growl_econ::now_ms(),
+        publisher_id: publisher.as_ref().map(|publisher| publisher.publisher_id.clone()),
+        release_id: publisher.as_ref().map(|publisher| publisher.release_id.clone()),
     };
     metadata.validate()?;
     let metadata_cid = content
@@ -210,6 +226,14 @@ pub async fn verify_publication<C: ContentAddressedStore + ?Sized>(
     {
         return Err(DiscoveryError::InvalidMetadata(
             "manifest product version differs from metadata".into(),
+        ));
+    }
+    let publisher = manifest.verify_publisher()?;
+    if metadata.publisher_id != publisher.as_ref().map(|value| value.publisher_id.clone())
+        || metadata.release_id != publisher.as_ref().map(|value| value.release_id.clone())
+    {
+        return Err(DiscoveryError::InvalidMetadata(
+            "manifest publisher identity differs from metadata".into(),
         ));
     }
 
@@ -662,6 +686,42 @@ mod tests {
         let verified = verify_publication(&content, &publication).await.unwrap();
         assert_eq!(verified.manifest.root_hash, manifest.root_hash);
         assert_eq!(verified.publication.metadata.content_version, 6);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn signed_publication_binds_metadata_to_publisher_and_release() {
+        let content = MemoryContent::default();
+        let path = std::env::temp_dir().join(format!(
+            "growl-discovery-signed-{}-{}",
+            std::process::id(),
+            growl_econ::now_ms()
+        ));
+        let manifest = test_manifest(&path);
+        let key = growl_core::PublisherKeypair::generate();
+        let profile = key
+            .sign_profile(growl_core::ProfileDraft {
+                display_name: "Studio".into(),
+                description: String::new(),
+                external_links: vec![],
+                created_at_ms: 1,
+            })
+            .unwrap();
+        let signed = manifest.sign_release(&key, profile, 2, None).unwrap();
+        let publication = publish_product(
+            &content,
+            &signed,
+            &libp2p::PeerId::random(),
+            MetadataDraft::default(),
+        )
+        .await
+        .unwrap();
+        let verified = verify_publication(&content, &publication).await.unwrap();
+        assert_eq!(verified.publication.metadata.publisher_id, Some(key.publisher_id()));
+        assert_eq!(
+            verified.publication.metadata.release_id,
+            Some(signed.publisher.unwrap().release_id),
+        );
         std::fs::remove_file(path).unwrap();
     }
 

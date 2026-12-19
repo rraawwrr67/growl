@@ -586,6 +586,9 @@ mod tests {
             cover: None,
             entry_path: None,
             chunk_lengths: vec![],
+            product_type: None,
+            platforms: vec![],
+            publisher: None,
         };
         store
             .upsert_file(

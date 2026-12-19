@@ -224,6 +224,8 @@ fn build_package(
     manifest.price_usd_micros = Some(price_usd_micros);
     manifest.cover = Some(cover);
     manifest.entry_path = Some(entry_path);
+    manifest.product_type = Some("game".into());
+    manifest.platforms = vec![current_platform().into()];
     manifest.validate().map_err(|error| error.to_string())?;
 
     let archive_path = games_dir.join(format!("{}.zip", manifest.root_hash));
@@ -268,6 +270,16 @@ fn read_cover(path: &Path) -> Result<String, String> {
         return Err("Cover must be a PNG, JPEG or WebP image".into());
     };
     Ok(format!("data:{mime};base64,{}", general_purpose::STANDARD.encode(bytes)))
+}
+
+fn current_platform() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "linux"
+    }
 }
 
 fn archive_stem(title: &str) -> String {

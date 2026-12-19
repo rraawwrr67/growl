@@ -14,6 +14,7 @@ pub mod node;
 mod peer_cache;
 pub mod protocol;
 pub mod relay;
+pub mod verification;
 
 pub use bootstrap::{run_bootstrap, BootstrapConfig};
 pub use discovery::{
@@ -29,6 +30,10 @@ pub use indexer::{run_indexer, verify_and_index, IndexStore, IndexerConfig};
 pub use node::{peer_id_at, peer_id_from_addr, Node, NodeConfig, NodeEvent, SeederAccounts};
 pub use protocol::{
     GrowlRequest, GrowlResponse, IndexRequest, IndexResponse, IndexedProduct,
-    INDEX_PROTOCOL_NAME, PROTOCOL_NAME,
+    VerificationRequest, VerificationResponse, INDEX_PROTOCOL_NAME, PROTOCOL_NAME,
+    VERIFICATION_PROTOCOL_NAME,
 };
 pub use relay::{run_relay, RelayConfig};
+pub use verification::{
+    sync_antispam_events, sync_verification_reports, AntiSpamSyncStats, VerificationSyncStats,
+};

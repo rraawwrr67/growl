@@ -2,9 +2,12 @@
 //! have, and where an interrupted download should resume from.
 
 mod schema;
+pub mod antispam;
 pub mod econ;
 pub mod reputation;
 pub mod rewards;
+pub mod verification;
+pub mod verification_trust;
 
 use std::path::{Path, PathBuf};
 
@@ -23,6 +26,15 @@ pub enum StoreError {
 
     #[error("file not found in store: {0}")]
     NotFound(String),
+
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+
+    #[error("verification error: {0}")]
+    Verification(#[from] growl_verification::VerificationError),
+
+    #[error("anti-spam error: {0}")]
+    AntiSpam(#[from] growl_antispam::AntiSpamError),
 }
 
 /// Role of a file entry in the local node.
@@ -291,6 +303,9 @@ mod tests {
             cover: None,
             entry_path: None,
             chunk_lengths: vec![],
+            product_type: None,
+            platforms: vec![],
+            publisher: None,
         }
     }
 

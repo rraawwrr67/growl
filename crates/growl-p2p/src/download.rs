@@ -55,6 +55,8 @@ pub struct DownloadSummary {
     pub web3_confirmation_failures: u64,
     /// Commitment of the single off-chain aggregate report, if one was prepared.
     pub web3_report_root: Option<String>,
+    /// Verified publisher origin, or None for a legacy unsigned manifest.
+    pub publisher: Option<growl_core::PublisherVerification>,
 }
 
 /// Download the file identified by `root_hash` from the swarm.
@@ -99,14 +101,16 @@ pub async fn download_file_with_web3(
     // 1. Obtain the manifest (locally or from the swarm).
     let manifest = match load_local_manifest(store, root_hash) {
         Some(m) => m,
-        None => fetch_manifest(node, store, root_hash).await?,
+        None => fetch_manifest(node, store, root_hash, NO_PEER_TIMEOUT).await?,
     };
 
+    let publisher = manifest.verify_publisher()?;
     info!(
-        "downloading {} ({} bytes, {} chunks)",
+        "downloading {} ({} bytes, {} chunks, publisher origin: {})",
         manifest.name,
         manifest.size,
-        manifest.chunk_count()
+        manifest.chunk_count(),
+        if publisher.is_some() { "signature verified" } else { "legacy unsigned" },
     );
 
     let existing = store.lock().unwrap().get_file(root_hash).ok();
@@ -127,6 +131,7 @@ pub async fn download_file_with_web3(
             web3_confirmations: 0,
             web3_confirmation_failures: 0,
             web3_report_root: None,
+            publisher,
         });
     }
 
@@ -290,6 +295,7 @@ pub async fn download_file_with_web3(
         web3_confirmations,
         web3_confirmation_failures,
         web3_report_root,
+        publisher,
     })
 }
 
@@ -525,9 +531,10 @@ async fn fetch_manifest(
     node: &Node,
     store: &SharedStore,
     root_hash: &str,
+    timeout: Duration,
 ) -> anyhow::Result<Manifest> {
     info!("fetching manifest for {root_hash}");
-    let deadline = tokio::time::Instant::now() + NO_PEER_TIMEOUT;
+    let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let peers = candidate_peers(node, store, root_hash, 0).await;
         for peer in &peers {
@@ -548,7 +555,7 @@ async fn fetch_manifest(
             }
         }
         if tokio::time::Instant::now() >= deadline {
-            anyhow::bail!("no peer has content {root_hash} within {:?}", NO_PEER_TIMEOUT);
+            anyhow::bail!("no peer has a valid manifest for content {root_hash} within {timeout:?}");
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
@@ -661,6 +668,9 @@ mod tests {
             cover: None,
             entry_path: None,
             chunk_lengths: vec![],
+            product_type: None,
+            platforms: vec![],
+            publisher: None,
         };
         let config = PaymentConfig {
             evm_payment_contract: Some(format!("0x{}", "33".repeat(20))),
@@ -881,6 +891,100 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
+    #[tokio::test]
+    async fn downloader_rejects_forged_publisher_and_downloads_valid_release() {
+        let directory = std::env::temp_dir().join(format!(
+            "growl-publisher-download-{}",
+            Keypair::generate_ed25519().public().to_peer_id(),
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("game.bin");
+        let payload = b"signed game payload";
+        std::fs::write(&source, payload).unwrap();
+        let key = growl_core::PublisherKeypair::generate();
+        let profile = key
+            .sign_profile(growl_core::ProfileDraft {
+                display_name: "Independent Studio".into(),
+                description: String::new(),
+                external_links: vec![],
+                created_at_ms: 1,
+            })
+            .unwrap();
+        let signed = Manifest::from_file_with_chunk_size(&source, 4)
+            .unwrap()
+            .sign_release(&key, profile, 2, None)
+            .unwrap();
+        let mut forged = signed.clone();
+        forged.cover = Some("data:image/png;base64,forged".into());
+
+        let seeder_store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        seeder_store
+            .lock()
+            .unwrap()
+            .upsert_file(&forged, FileRole::Seeding, &source)
+            .unwrap();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let seeder = Node::start(
+            seeder_store.clone(),
+            crate::NodeConfig {
+                port,
+                mdns: false,
+                ..crate::NodeConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        seeder.start_providing(&signed.root_hash).await;
+        let buyer_store = Arc::new(Mutex::new(Store::open_in_memory().unwrap()));
+        let buyer = Node::start(
+            buyer_store.clone(),
+            crate::NodeConfig {
+                bootstrap: vec![format!("/ip4/127.0.0.1/tcp/{port}/p2p/{}", seeder.peer_id)],
+                mdns: false,
+                ..crate::NodeConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        buyer.wait_for_peer(Duration::from_secs(10)).await;
+
+        let rejected = fetch_manifest(
+            &buyer,
+            &buyer_store,
+            &signed.root_hash,
+            Duration::from_millis(500),
+        )
+        .await;
+        assert!(rejected.is_err());
+
+        seeder_store
+            .lock()
+            .unwrap()
+            .upsert_file(&signed, FileRole::Seeding, &source)
+            .unwrap();
+        let output = directory.join("downloaded.bin");
+        let summary = tokio::time::timeout(
+            Duration::from_secs(30),
+            download_file(&buyer, &buyer_store, &signed.root_hash, &output, |_| {}),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(std::fs::read(output).unwrap(), payload);
+        assert_eq!(
+            summary.publisher.unwrap().publisher_id,
+            key.publisher_id(),
+        );
+
+        buyer.shutdown().await;
+        seeder.shutdown().await;
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn local_copy_must_match_every_manifest_chunk() {
         let leaves = vec![sha256(b"abcd"), sha256(b"efgh")];
@@ -898,6 +1002,9 @@ mod tests {
             cover: None,
             entry_path: None,
             chunk_lengths: vec![],
+            product_type: None,
+            platforms: vec![],
+            publisher: None,
         };
         let path = std::env::temp_dir().join(format!(
             "growl-local-copy-{}",

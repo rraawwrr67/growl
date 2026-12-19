@@ -821,7 +821,7 @@ mod tests {
             version: 1, name: "product.bin".into(), size: chunk_count * 4, chunk_size: 4,
             chunk_hashes: leaves.iter().map(hash_to_hex).collect(), root_hash: root.clone(),
             algo: "fixed".into(), product: Some("game".into()), content_version: Some(7),
-            price_usd_micros: None, cover: None, entry_path: None, chunk_lengths: vec![],
+            price_usd_micros: None, cover: None, entry_path: None, chunk_lengths: vec![], product_type: None, platforms: vec![], publisher: None,
         };
         let config = PaymentConfig {
             evm_payment_contract: Some(format!("0x{}", "33".repeat(20))),

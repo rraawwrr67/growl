@@ -32,7 +32,8 @@ use growl_store::Store;
 
 use crate::protocol::{
     GrowlRequest, GrowlResponse, IndexRequest, IndexResponse, IndexedProduct,
-    INDEX_PROTOCOL_NAME, PROTOCOL_NAME,
+    VerificationRequest, VerificationResponse, INDEX_PROTOCOL_NAME, PROTOCOL_NAME,
+    VERIFICATION_PROTOCOL_NAME,
 };
 use crate::peer_cache::PeerCache;
 use crate::PublishedProduct;
@@ -81,6 +82,8 @@ const MAX_REJECTED_REQUESTS_BEFORE_DISCONNECT: u32 = 16;
 
 const MAX_INDEX_REQUEST_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_INDEX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_VERIFICATION_REQUEST_BYTES: u64 = 8 * 1024 * 1024 + 64 * 1024;
+const MAX_VERIFICATION_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(NetworkBehaviour)]
 pub struct GrowlBehaviour {
@@ -92,6 +95,7 @@ pub struct GrowlBehaviour {
     dcutr: dcutr::Behaviour,
     exchange: request_response::json::Behaviour<GrowlRequest, GrowlResponse>,
     index: request_response::json::Behaviour<IndexRequest, IndexResponse>,
+    verification: request_response::json::Behaviour<VerificationRequest, VerificationResponse>,
     limits: libp2p_connection_limits::Behaviour,
 }
 
@@ -149,6 +153,40 @@ enum Command {
         network: PaymentNetwork,
         reply: oneshot::Sender<Result<TransferAttestation, String>>,
     },
+    PublishVerificationReport {
+        report: growl_verification::VerificationReport,
+    },
+    GetVerificationReports {
+        peer: PeerId,
+        release_id: String,
+        manifest_hash: String,
+        limit: u32,
+        reply: oneshot::Sender<Result<Vec<growl_verification::VerificationReport>, String>>,
+    },
+    GetReleaseCandidates {
+        peer: PeerId,
+        since_ms: u64,
+        limit: u32,
+        reply: oneshot::Sender<Result<Vec<growl_verification::ReleaseCandidate>, String>>,
+    },
+    PublishVerifierEvent {
+        event: growl_verification::VerifierKeyEvent,
+    },
+    GetVerifierEvents {
+        peer: PeerId,
+        verifier_id: String,
+        reply: oneshot::Sender<Result<Vec<growl_verification::VerifierKeyEvent>, String>>,
+    },
+    PublishAntiSpamEvent {
+        event: growl_antispam::AntiSpamEvent,
+    },
+    GetAntiSpamEvents {
+        peer: PeerId,
+        subject_id: String,
+        after_event_id: Option<String>,
+        limit: u32,
+        reply: oneshot::Sender<Result<Vec<growl_antispam::AntiSpamEvent>, String>>,
+    },
     ConnectedPeers {
         reply: oneshot::Sender<Vec<PeerId>>,
     },
@@ -184,6 +222,11 @@ enum PendingKind {
     TransferReceipt(oneshot::Sender<Result<TransferAttestation, String>>),
     Index(oneshot::Sender<Result<(), String>>),
     Search(oneshot::Sender<Result<Vec<IndexedProduct>, String>>),
+    VerificationPublish,
+    VerificationReports(oneshot::Sender<Result<Vec<growl_verification::VerificationReport>, String>>),
+    ReleaseCandidates(oneshot::Sender<Result<Vec<growl_verification::ReleaseCandidate>, String>>),
+    VerifierEvents(oneshot::Sender<Result<Vec<growl_verification::VerifierKeyEvent>, String>>),
+    AntiSpamEvents(oneshot::Sender<Result<Vec<growl_antispam::AntiSpamEvent>, String>>),
 }
 
 struct ProviderSearch {
@@ -279,6 +322,19 @@ impl Node {
                         .with_request_timeout(Duration::from_secs(60))
                         .with_max_concurrent_streams(32),
                 );
+                let verification_codec = request_response::json::codec::Codec::<VerificationRequest, VerificationResponse>::default()
+                    .set_request_size_maximum(MAX_VERIFICATION_REQUEST_BYTES)
+                    .set_response_size_maximum(MAX_VERIFICATION_RESPONSE_BYTES);
+                let verification = request_response::json::Behaviour::with_codec(
+                    verification_codec,
+                    [(
+                        StreamProtocol::new(VERIFICATION_PROTOCOL_NAME),
+                        request_response::ProtocolSupport::Full,
+                    )],
+                    request_response::Config::default()
+                        .with_request_timeout(Duration::from_secs(60))
+                        .with_max_concurrent_streams(32),
+                );
 
                 GrowlBehaviour {
                     mdns: Toggle::from(mdns_behaviour),
@@ -295,6 +351,7 @@ impl Node {
                     dcutr: dcutr::Behaviour::new(peer_id),
                     exchange,
                     index,
+                    verification,
                     limits: libp2p_connection_limits::Behaviour::new(connection_limits()),
                 }
             })?
@@ -515,6 +572,117 @@ impl Node {
         rx.await.map_err(|_| "node is down".to_string())?
     }
 
+    pub async fn publish_verification_report(
+        &self,
+        report: growl_verification::VerificationReport,
+    ) -> Result<(), String> {
+        if !report.is_v2() {
+            return Err("only v2 reports with an independent verifier identity can be published".into());
+        }
+        self.cmd_tx
+            .send(Command::PublishVerificationReport { report })
+            .await
+            .map_err(|_| "node is down".to_string())
+    }
+
+    pub async fn get_verification_reports(
+        &self,
+        peer: PeerId,
+        release_id: String,
+        manifest_hash: String,
+        limit: u32,
+    ) -> Result<Vec<growl_verification::VerificationReport>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::GetVerificationReports {
+                peer,
+                release_id,
+                manifest_hash,
+                limit,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| "node is down".to_string())?;
+        rx.await.map_err(|_| "node is down".to_string())?
+    }
+
+    pub async fn get_release_candidates(
+        &self,
+        peer: PeerId,
+        since_ms: u64,
+        limit: u32,
+    ) -> Result<Vec<growl_verification::ReleaseCandidate>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::GetReleaseCandidates {
+                peer,
+                since_ms,
+                limit,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| "node is down".to_string())?;
+        rx.await.map_err(|_| "node is down".to_string())?
+    }
+
+    pub async fn publish_verifier_event(
+        &self,
+        event: growl_verification::VerifierKeyEvent,
+    ) -> Result<(), String> {
+        self.cmd_tx
+            .send(Command::PublishVerifierEvent { event })
+            .await
+            .map_err(|_| "node is down".to_string())
+    }
+
+    pub async fn get_verifier_events(
+        &self,
+        peer: PeerId,
+        verifier_id: String,
+    ) -> Result<Vec<growl_verification::VerifierKeyEvent>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::GetVerifierEvents {
+                peer,
+                verifier_id,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| "node is down".to_string())?;
+        rx.await.map_err(|_| "node is down".to_string())?
+    }
+
+    pub async fn publish_antispam_event(
+        &self,
+        event: growl_antispam::AntiSpamEvent,
+    ) -> Result<(), String> {
+        self.cmd_tx
+            .send(Command::PublishAntiSpamEvent { event })
+            .await
+            .map_err(|_| "node is down".to_string())
+    }
+
+    pub async fn get_antispam_events(
+        &self,
+        peer: PeerId,
+        subject_id: String,
+        after_event_id: Option<String>,
+        limit: u32,
+    ) -> Result<Vec<growl_antispam::AntiSpamEvent>, String> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::GetAntiSpamEvents {
+                peer,
+                subject_id,
+                after_event_id,
+                limit,
+                reply: tx,
+            })
+            .await
+            .map_err(|_| "node is down".to_string())?;
+        rx.await.map_err(|_| "node is down".to_string())?
+    }
+
     /// Announce in the DHT that we provide `root_hash`.
     pub async fn start_providing(&self, root_hash: &str) {
         let _ = self
@@ -720,6 +888,7 @@ async fn event_loop(
     let mut peers: HashSet<PeerId> = HashSet::new();
     let mut pending: HashMap<request_response::OutboundRequestId, PendingKind> = HashMap::new();
     let mut index_pending: HashMap<request_response::OutboundRequestId, PendingKind> = HashMap::new();
+    let mut verification_pending: HashMap<request_response::OutboundRequestId, PendingKind> = HashMap::new();
     let mut provider_searches: HashMap<kad::QueryId, ProviderSearch> = HashMap::new();
     let mut request_limits = RequestRateLimiter::default();
     // Content we want to announce; retried until the DHT accepts it.
@@ -782,6 +951,89 @@ async fn event_loop(
                             GrowlRequest::SubmitTransferReceipt { receipt, purchase_id, network },
                         );
                         pending.insert(id, PendingKind::TransferReceipt(reply));
+                    }
+                    Command::PublishVerificationReport { report } => {
+                        for peer in peers.iter().copied() {
+                            if verification_pending.len() >= MAX_PENDING_OUTBOUND_REQUESTS {
+                                warn!("dropping verification report for {peer}: too many requests");
+                                break;
+                            }
+                            let id = swarm.behaviour_mut().verification.send_request(
+                                &peer,
+                                VerificationRequest::PublishReport { report: report.clone() },
+                            );
+                            verification_pending.insert(id, PendingKind::VerificationPublish);
+                        }
+                    }
+                    Command::GetVerificationReports { peer, release_id, manifest_hash, limit, reply } => {
+                        if verification_pending.len() >= MAX_PENDING_OUTBOUND_REQUESTS {
+                            let _ = reply.send(Err("too many pending verification requests".into()));
+                            continue;
+                        }
+                        let id = swarm.behaviour_mut().verification.send_request(
+                            &peer,
+                            VerificationRequest::GetReports { release_id, manifest_hash, limit },
+                        );
+                        verification_pending.insert(id, PendingKind::VerificationReports(reply));
+                    }
+                    Command::GetReleaseCandidates { peer, since_ms, limit, reply } => {
+                        if verification_pending.len() >= MAX_PENDING_OUTBOUND_REQUESTS {
+                            let _ = reply.send(Err("too many pending verification requests".into()));
+                            continue;
+                        }
+                        let id = swarm.behaviour_mut().verification.send_request(
+                            &peer,
+                            VerificationRequest::GetReleaseCandidates { since_ms, limit },
+                        );
+                        verification_pending.insert(id, PendingKind::ReleaseCandidates(reply));
+                    }
+                    Command::PublishVerifierEvent { event } => {
+                        for peer in peers.iter().copied() {
+                            if verification_pending.len() >= MAX_PENDING_OUTBOUND_REQUESTS {
+                                warn!("dropping verifier event for {peer}: too many requests");
+                                break;
+                            }
+                            let id = swarm.behaviour_mut().verification.send_request(
+                                &peer,
+                                VerificationRequest::PublishVerifierEvent { event: event.clone() },
+                            );
+                            verification_pending.insert(id, PendingKind::VerificationPublish);
+                        }
+                    }
+                    Command::GetVerifierEvents { peer, verifier_id, reply } => {
+                        if verification_pending.len() >= MAX_PENDING_OUTBOUND_REQUESTS {
+                            let _ = reply.send(Err("too many pending verification requests".into()));
+                            continue;
+                        }
+                        let id = swarm.behaviour_mut().verification.send_request(
+                            &peer,
+                            VerificationRequest::GetVerifierEvents { verifier_id },
+                        );
+                        verification_pending.insert(id, PendingKind::VerifierEvents(reply));
+                    }
+                    Command::PublishAntiSpamEvent { event } => {
+                        for peer in peers.iter().copied() {
+                            if verification_pending.len() >= MAX_PENDING_OUTBOUND_REQUESTS {
+                                warn!("dropping anti-spam event for {peer}: too many requests");
+                                break;
+                            }
+                            let id = swarm.behaviour_mut().verification.send_request(
+                                &peer,
+                                VerificationRequest::PublishAntiSpamEvent { event: event.clone() },
+                            );
+                            verification_pending.insert(id, PendingKind::VerificationPublish);
+                        }
+                    }
+                    Command::GetAntiSpamEvents { peer, subject_id, after_event_id, limit, reply } => {
+                        if verification_pending.len() >= MAX_PENDING_OUTBOUND_REQUESTS {
+                            let _ = reply.send(Err("too many pending anti-spam requests".into()));
+                            continue;
+                        }
+                        let id = swarm.behaviour_mut().verification.send_request(
+                            &peer,
+                            VerificationRequest::GetAntiSpamEvents { subject_id, after_event_id, limit },
+                        );
+                        verification_pending.insert(id, PendingKind::AntiSpamEvents(reply));
                     }
                     Command::ConnectedPeers { reply } => {
                         let _ = reply.send(peers.iter().copied().collect());
@@ -1158,6 +1410,50 @@ async fn event_loop(
                         }
                     }
 
+                    SwarmEvent::Behaviour(GrowlBehaviourEvent::Verification(
+                        request_response::Event::Message { peer, message, .. },
+                    )) => match message {
+                        request_response::Message::Request { request, channel, .. } => {
+                            let decision = request_limits.check(peer);
+                            let response = if decision == RequestDecision::Allowed {
+                                serve_verification_request(&store, request)
+                            } else {
+                                VerificationResponse::RateLimited
+                            };
+                            if swarm.behaviour_mut().verification.send_response(channel, response).is_err() {
+                                debug!("verification response channel for {peer} is already closed");
+                            }
+                            if decision == RequestDecision::Disconnect {
+                                let _ = swarm.disconnect_peer_id(peer);
+                            }
+                        }
+                        request_response::Message::Response { request_id, response } => {
+                            if let Some(kind) = verification_pending.remove(&request_id) {
+                                deliver_verification_response(kind, response);
+                            }
+                        }
+                    },
+                    SwarmEvent::Behaviour(GrowlBehaviourEvent::Verification(
+                        request_response::Event::OutboundFailure { request_id, error, .. },
+                    )) => {
+                        if let Some(kind) = verification_pending.remove(&request_id) {
+                            let message = format!("verification request failed: {error:?}");
+                            match kind {
+                                PendingKind::VerificationReports(tx) => { let _ = tx.send(Err(message)); }
+                                PendingKind::ReleaseCandidates(tx) => { let _ = tx.send(Err(message)); }
+                                PendingKind::VerifierEvents(tx) => { let _ = tx.send(Err(message)); }
+                                PendingKind::AntiSpamEvents(tx) => { let _ = tx.send(Err(message)); }
+                                PendingKind::VerificationPublish => debug!("{message}"),
+                                _ => {}
+                            }
+                        }
+                    }
+                    SwarmEvent::Behaviour(GrowlBehaviourEvent::Verification(
+                        request_response::Event::InboundFailure { peer, error, .. },
+                    )) => {
+                        debug!("inbound verification failure from {peer}: {error:?}");
+                    }
+
                     SwarmEvent::Behaviour(GrowlBehaviourEvent::Exchange(
                         request_response::Event::Message { peer, message, .. },
                     )) => match message {
@@ -1220,6 +1516,191 @@ async fn event_loop(
     }
 }
 
+fn serve_verification_request(
+    store: &SharedStore,
+    request: VerificationRequest,
+) -> VerificationResponse {
+    match request {
+        VerificationRequest::PublishReport { report } => {
+            if !report.is_v2() {
+                return VerificationResponse::Rejected {
+                    reason: "only v2 reports are accepted".into(),
+                };
+            }
+            match serde_json::to_vec(&report) {
+                Ok(bytes) if bytes.len() > growl_verification::MAX_REPORT_BYTES => {
+                    return VerificationResponse::Rejected {
+                        reason: "report exceeds the size limit".into(),
+                    };
+                }
+                Err(error) => {
+                    return VerificationResponse::Rejected {
+                        reason: error.to_string(),
+                    };
+                }
+                _ => {}
+            }
+            let result = store
+                .lock()
+                .map_err(|error| error.to_string())
+                .and_then(|store| {
+                    store
+                        .save_verification_report(&report)
+                        .map_err(|error| error.to_string())
+                });
+            match result {
+                Ok(()) => VerificationResponse::Accepted,
+                Err(reason) => VerificationResponse::Rejected { reason },
+            }
+        }
+        VerificationRequest::GetReports { release_id, manifest_hash, limit } => {
+            let result = store
+                .lock()
+                .map_err(|error| error.to_string())
+                .and_then(|store| {
+                    store
+                        .reports_for_subject(&release_id, &manifest_hash, limit.clamp(1, 32) as usize)
+                        .map_err(|error| error.to_string())
+                });
+            match result {
+                Ok(reports) => {
+                    let mut bounded = Vec::new();
+                    let mut bytes = 0usize;
+                    for report in reports {
+                        let size = serde_json::to_vec(&report).map(|value| value.len()).unwrap_or(usize::MAX);
+                        if size > growl_verification::MAX_REPORT_BYTES
+                            || bytes.saturating_add(size) > MAX_VERIFICATION_RESPONSE_BYTES as usize - 64 * 1024
+                        {
+                            continue;
+                        }
+                        bytes += size;
+                        bounded.push(report);
+                    }
+                    VerificationResponse::Reports { reports: bounded }
+                }
+                Err(reason) => VerificationResponse::Rejected { reason },
+            }
+        }
+        VerificationRequest::GetReleaseCandidates { since_ms, limit } => {
+            let result = store
+                .lock()
+                .map_err(|error| error.to_string())
+                .and_then(|store| {
+                    store
+                        .release_candidates(since_ms, limit.clamp(1, 64) as usize)
+                        .map_err(|error| error.to_string())
+                });
+            match result {
+                Ok(releases) => VerificationResponse::ReleaseCandidates { releases },
+                Err(reason) => VerificationResponse::Rejected { reason },
+            }
+        }
+        VerificationRequest::PublishVerifierEvent { event } => {
+            let result = store
+                .lock()
+                .map_err(|error| error.to_string())
+                .and_then(|store| store.save_verifier_event(&event).map_err(|error| error.to_string()));
+            match result {
+                Ok(()) => VerificationResponse::Accepted,
+                Err(reason) => VerificationResponse::Rejected { reason },
+            }
+        }
+        VerificationRequest::PublishAntiSpamEvent { event } => {
+            let result = store
+                .lock()
+                .map_err(|error| error.to_string())
+                .and_then(|store| store.save_antispam_event(&event).map_err(|error| error.to_string()));
+            match result {
+                Ok(_) => VerificationResponse::Accepted,
+                Err(reason) => VerificationResponse::Rejected { reason },
+            }
+        }
+        VerificationRequest::GetAntiSpamEvents { subject_id, after_event_id, limit } => {
+            let result = store
+                .lock()
+                .map_err(|error| error.to_string())
+                .and_then(|store| {
+                    store
+                        .antispam_events(&subject_id, after_event_id.as_deref(), limit.clamp(1, 64) as usize)
+                        .map_err(|error| error.to_string())
+                });
+            match result {
+                Ok(events) => VerificationResponse::AntiSpamEvents { events },
+                Err(reason) => VerificationResponse::Rejected { reason },
+            }
+        }
+        VerificationRequest::GetVerifierEvents { verifier_id } => {
+            let result = store
+                .lock()
+                .map_err(|error| error.to_string())
+                .and_then(|store| store.verifier_events(&verifier_id).map_err(|error| error.to_string()));
+            match result {
+                Ok(events) => VerificationResponse::VerifierEvents { events },
+                Err(reason) => VerificationResponse::Rejected { reason },
+            }
+        }
+    }
+}
+
+fn deliver_verification_response(kind: PendingKind, response: VerificationResponse) {
+    match (kind, response) {
+        (PendingKind::VerificationReports(tx), VerificationResponse::Reports { reports }) => {
+            let _ = tx.send(Ok(reports));
+        }
+        (PendingKind::ReleaseCandidates(tx), VerificationResponse::ReleaseCandidates { releases }) => {
+            let _ = tx.send(Ok(releases));
+        }
+        (PendingKind::VerifierEvents(tx), VerificationResponse::VerifierEvents { events }) => {
+            let _ = tx.send(Ok(events));
+        }
+        (PendingKind::AntiSpamEvents(tx), VerificationResponse::AntiSpamEvents { events }) => {
+            let _ = tx.send(Ok(events));
+        }
+        (PendingKind::VerificationPublish, VerificationResponse::Accepted) => {}
+        (PendingKind::VerificationPublish, VerificationResponse::Rejected { reason }) => {
+            debug!("verification publication rejected: {reason}");
+        }
+        (PendingKind::VerificationPublish, _) => {}
+        (PendingKind::VerificationReports(tx), VerificationResponse::Rejected { reason }) => {
+            let _ = tx.send(Err(reason));
+        }
+        (PendingKind::ReleaseCandidates(tx), VerificationResponse::Rejected { reason }) => {
+            let _ = tx.send(Err(reason));
+        }
+        (PendingKind::VerifierEvents(tx), VerificationResponse::Rejected { reason }) => {
+            let _ = tx.send(Err(reason));
+        }
+        (PendingKind::AntiSpamEvents(tx), VerificationResponse::Rejected { reason }) => {
+            let _ = tx.send(Err(reason));
+        }
+        (PendingKind::VerificationReports(tx), VerificationResponse::RateLimited) => {
+            let _ = tx.send(Err("peer rate limited the verification request".into()));
+        }
+        (PendingKind::ReleaseCandidates(tx), VerificationResponse::RateLimited) => {
+            let _ = tx.send(Err("peer rate limited the verification request".into()));
+        }
+        (PendingKind::VerifierEvents(tx), VerificationResponse::RateLimited) => {
+            let _ = tx.send(Err("peer rate limited the verification request".into()));
+        }
+        (PendingKind::AntiSpamEvents(tx), VerificationResponse::RateLimited) => {
+            let _ = tx.send(Err("peer rate limited the anti-spam request".into()));
+        }
+        (PendingKind::VerificationReports(tx), _) => {
+            let _ = tx.send(Err("peer returned an invalid verification response".into()));
+        }
+        (PendingKind::ReleaseCandidates(tx), _) => {
+            let _ = tx.send(Err("peer returned an invalid verification response".into()));
+        }
+        (PendingKind::VerifierEvents(tx), _) => {
+            let _ = tx.send(Err("peer returned an invalid verification response".into()));
+        }
+        (PendingKind::AntiSpamEvents(tx), _) => {
+            let _ = tx.send(Err("peer returned an invalid anti-spam response".into()));
+        }
+        _ => {}
+    }
+}
+
 /// Publish a provider record; the record stays queued in `to_announce`
 /// until the DHT confirms the query succeeded (or is retried on failure).
 fn announce(
@@ -1261,8 +1742,10 @@ fn serve_request(
             };
             match entry {
                 Some(e) => match Manifest::from_json(&e.manifest_json) {
-                    Ok(manifest) => GrowlResponse::Manifest { manifest },
-                    Err(_) => GrowlResponse::NotFound,
+                    Ok(manifest) if manifest.validate().is_ok() => {
+                        GrowlResponse::Manifest { manifest }
+                    }
+                    _ => GrowlResponse::NotFound,
                 },
                 None => GrowlResponse::NotFound,
             }

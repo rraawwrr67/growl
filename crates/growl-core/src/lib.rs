@@ -9,6 +9,7 @@ pub mod chunker;
 pub mod error;
 pub mod manifest;
 pub mod merkle;
+pub mod publisher;
 
 pub use cdc::{chunk_bytes_cdc, chunk_file_cdc, CdcParams};
 
@@ -16,6 +17,10 @@ pub use chunker::{chunk_file, chunk_hashes, ChunkInfo, DEFAULT_CHUNK_SIZE};
 pub use error::CoreError;
 pub use manifest::Manifest;
 pub use merkle::{merkle_root, verify_proof, MerkleProof, ProofStep, Side};
+pub use publisher::{
+    ProfileDraft, PublisherKeypair, PublisherProfile, PublisherVerification, SignedPublisherProfile,
+    SignedRelease, PUBLISHER_KEY_STORE_SCHEMA, PUBLISHER_PROFILE_SCHEMA, RELEASE_SIGNATURE_SCHEMA,
+};
 
 /// 32-byte SHA-256 digest used everywhere in the protocol.
 pub type Hash = [u8; 32];

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { FileUp, FolderOpen, Image as ImageIcon, LoaderCircle, PackageOpen, Play, Plus, X } from "lucide-react";
-import type { GameSourceFile, PublishGameInput } from "./gamePublishing";
+import { FileUp, FolderOpen, Image as ImageIcon, KeyRound, LoaderCircle, PackageOpen, Play, Plus, ShieldCheck, X } from "lucide-react";
+import type { GameSourceFile, LimitDecision, PublishGameInput, PublisherHistory, PublisherStatus } from "./gamePublishing";
 import { useTranslation } from "./language";
 
 function fileName(path: string): string {
@@ -25,19 +25,69 @@ export default function PublishGameDialog({
   const [inspecting, setInspecting] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [publisherStatus, setPublisherStatus] = useState<PublisherStatus | null>(null);
+  const [publisherName, setPublisherName] = useState("");
+  const [publisherDescription, setPublisherDescription] = useState("");
+  const [publisherLink, setPublisherLink] = useState("");
+  const [publisherPassword, setPublisherPassword] = useState("");
+  const [publisherPasswordConfirm, setPublisherPasswordConfirm] = useState("");
+  const [identityBusy, setIdentityBusy] = useState(false);
+  const [limits, setLimits] = useState<LimitDecision | null>(null);
+  const [history, setHistory] = useState<PublisherHistory | null>(null);
   const titleRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
     titleRef.current?.focus();
+    void (async () => {
+      try {
+        const { invoke } = await import("@tauri-apps/api/core");
+        setPublisherStatus(await invoke<PublisherStatus>("publisher_status"));
+      } catch (statusError) {
+        setError(String(statusError));
+      }
+    })();
     return () => {
       document.body.style.overflow = previousOverflow;
     };
   }, []);
 
+  useEffect(() => {
+    if (!publisherStatus?.unlocked || !title.trim()) {
+      setLimits(null);
+      setHistory(null);
+      return;
+    }
+    let active = true;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const { invoke } = await import("@tauri-apps/api/core");
+          const [decision, publisherHistory] = await Promise.all([
+            invoke<LimitDecision>("publisher_limits", { product: title.trim() }),
+            invoke<PublisherHistory>("publisher_history"),
+          ]);
+          if (active) {
+            setLimits(decision);
+            setHistory(publisherHistory);
+          }
+        } catch {
+          if (active) {
+            setLimits(null);
+            setHistory(null);
+          }
+        }
+      })();
+    }, 250);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [title, publisherStatus?.unlocked]);
+
   const close = () => {
-    if (!busy) onClose();
+    if (!busy && !identityBusy) onClose();
   };
 
   const chooseCover = async () => {
@@ -110,9 +160,66 @@ export default function PublishGameDialog({
     }
   };
 
+  const createPublisher = async () => {
+    if (publisherPassword !== publisherPasswordConfirm) {
+      setError(t("Пароли издателя не совпадают.", "Publisher passwords do not match."));
+      return;
+    }
+    setIdentityBusy(true);
+    setError(null);
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const status = await invoke<PublisherStatus>("create_publisher", {
+        displayName: publisherName.trim(),
+        description: publisherDescription.trim(),
+        externalLinks: publisherLink.trim() ? [publisherLink.trim()] : [],
+        password: publisherPassword,
+      });
+      setPublisherStatus(status);
+      setPublisherPassword("");
+      setPublisherPasswordConfirm("");
+    } catch (identityError) {
+      setError(String(identityError).replace(/^Error:\s*/i, ""));
+    } finally {
+      setIdentityBusy(false);
+    }
+  };
+
+  const unlockPublisher = async () => {
+    setIdentityBusy(true);
+    setError(null);
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const status = await invoke<PublisherStatus>("unlock_publisher", { password: publisherPassword });
+      setPublisherStatus(status);
+      setPublisherPassword("");
+    } catch (identityError) {
+      setError(String(identityError).replace(/^Error:\s*/i, ""));
+    } finally {
+      setIdentityBusy(false);
+    }
+  };
+
+  const lockPublisher = async () => {
+    setIdentityBusy(true);
+    setError(null);
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      setPublisherStatus(await invoke<PublisherStatus>("lock_publisher"));
+    } catch (identityError) {
+      setError(String(identityError).replace(/^Error:\s*/i, ""));
+    } finally {
+      setIdentityBusy(false);
+    }
+  };
+
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
     if (busy) return;
+    if (!publisherStatus?.unlocked) {
+      setError(t("Сначала создайте или разблокируйте идентичность издателя.", "Create or unlock your publisher identity first."));
+      return;
+    }
     if (!/^\d+(?:\.\d{1,6})?$/.test(priceUsd.trim()) || Number(priceUsd) <= 0) {
       setError(t("Укажите цену больше нуля, не более 6 знаков после запятой.", "Enter a price above zero with at most 6 decimal places."));
       return;
@@ -162,6 +269,96 @@ export default function PublishGameDialog({
         </div>
 
         <form className="publish-form" onSubmit={(event) => void submit(event)}>
+          <section className="publisher-identity-panel" aria-label={t("Идентичность издателя", "Publisher identity")}>
+            <div className="publisher-identity-heading">
+              <span><KeyRound size={18} /></span>
+              <div>
+                <strong>{t("Подпись издателя", "Publisher signature")}</strong>
+                <small>{t("Ключ создаётся локально и не заменяет проверку безопасности игры.", "The key is created locally and does not replace a game safety review.")}</small>
+              </div>
+            </div>
+
+            {!publisherStatus ? (
+              <p className="publisher-identity-loading"><LoaderCircle className="spin" size={15} />{t("Читаем локальную идентичность…", "Loading local identity…")}</p>
+            ) : publisherStatus.unlocked && publisherStatus.profile ? (
+              <div className="publisher-identity-ready">
+                <ShieldCheck size={18} />
+                <div>
+                  <strong>{publisherStatus.profile.displayName}</strong>
+                  <small title={publisherStatus.profile.publisherId}>{publisherStatus.profile.publisherId}</small>
+                </div>
+                <button type="button" className="text-button" onClick={() => void lockPublisher()} disabled={busy || identityBusy}>
+                  {t("Заблокировать", "Lock")}
+                </button>
+              </div>
+            ) : publisherStatus.configured ? (
+              <div className="publisher-identity-unlock">
+                <div className="publisher-identity-current">
+                  <strong>{publisherStatus.profile?.displayName}</strong>
+                  <small title={publisherStatus.profile?.publisherId}>{publisherStatus.profile?.publisherId}</small>
+                </div>
+                <div className="publisher-password-row">
+                  <input
+                    type="password"
+                    value={publisherPassword}
+                    onChange={(event) => setPublisherPassword(event.target.value)}
+                    placeholder={t("Пароль издателя", "Publisher password")}
+                    autoComplete="current-password"
+                    disabled={busy || identityBusy}
+                    aria-label={t("Пароль издателя", "Publisher password")}
+                  />
+                  <button type="button" className="secondary-button" onClick={() => void unlockPublisher()} disabled={busy || identityBusy || !publisherPassword}>
+                    {identityBusy ? <LoaderCircle className="spin" size={16} /> : <KeyRound size={16} />}
+                    {t("Разблокировать", "Unlock")}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="publisher-identity-create">
+                <div className="publish-fields">
+                  <label className="publish-field">
+                    <span>{t("Название издателя", "Publisher name")}</span>
+                    <input value={publisherName} onChange={(event) => setPublisherName(event.target.value)} maxLength={128} disabled={busy || identityBusy} />
+                  </label>
+                  <label className="publish-field">
+                    <span>{t("Пароль ключа", "Key password")}</span>
+                    <input type="password" value={publisherPassword} onChange={(event) => setPublisherPassword(event.target.value)} minLength={8} autoComplete="new-password" disabled={busy || identityBusy} />
+                  </label>
+                </div>
+                <label className="publish-field">
+                  <span>{t("Повторите пароль ключа", "Confirm key password")}</span>
+                  <input type="password" value={publisherPasswordConfirm} onChange={(event) => setPublisherPasswordConfirm(event.target.value)} minLength={8} autoComplete="new-password" disabled={busy || identityBusy} />
+                </label>
+                <label className="publish-field">
+                  <span>{t("Описание (необязательно)", "Description (optional)")}</span>
+                  <input value={publisherDescription} onChange={(event) => setPublisherDescription(event.target.value)} maxLength={512} disabled={busy || identityBusy} />
+                </label>
+                <label className="publish-field">
+                  <span>{t("Сайт (необязательно)", "Website (optional)")}</span>
+                  <input type="url" value={publisherLink} onChange={(event) => setPublisherLink(event.target.value)} placeholder="https://" disabled={busy || identityBusy} />
+                </label>
+                <button type="button" className="secondary-button" onClick={() => void createPublisher()} disabled={busy || identityBusy || !publisherName.trim() || publisherPassword.length < 8 || publisherPassword !== publisherPasswordConfirm}>
+                  {identityBusy ? <LoaderCircle className="spin" size={16} /> : <KeyRound size={16} />}
+                  {t("Создать издателя", "Create publisher")}
+                </button>
+              </div>
+            )}
+            <small className="publisher-key-note">{t("Приватный ключ хранится зашифрованным паролем. Для каждой новой публикации нужна разблокировка после перезапуска.", "The private key is stored encrypted with your password. Unlock it after restarting before publishing.")}</small>
+          </section>
+
+          {limits && (
+            <section className={`publisher-limits-panel ${limits.allowed ? "" : "limited"}`}>
+              <div><span>{t("Уровень издателя", "Publisher tier")}</span><strong>{limits.tier}</strong></div>
+              <div><span>{t("Публикаций осталось", "Publications left")}</span><strong>{limits.publicationsRemaining}</strong></div>
+              <div><span>{t("Активных слотов", "Active slots")}</span><strong>{limits.activeRemaining}</strong></div>
+              <div><span>{t("Обновлений", "Updates left")}</span><strong>{limits.updatesRemaining}</strong></div>
+              {history && history.confirmedIncidents > history.remediatedIncidents && (
+                <small>{t(`Активных подтверждённых инцидентов: ${history.confirmedIncidents - history.remediatedIncidents}`, `Active confirmed incidents: ${history.confirmedIncidents - history.remediatedIncidents}`)}</small>
+              )}
+              {!limits.allowed && <small>{limits.reason}</small>}
+            </section>
+          )}
+
           <div className="publish-fields">
             <label className="publish-field">
               <span>{t("Название игры", "Game title")}</span>
@@ -271,7 +468,7 @@ export default function PublishGameDialog({
             <button
               type="submit"
               className="primary-button"
-              disabled={busy || inspecting || !title.trim() || !coverPath || sourceFiles.length === 0 || !entryPath}
+              disabled={busy || inspecting || !publisherStatus?.unlocked || limits?.allowed === false || !title.trim() || !coverPath || sourceFiles.length === 0 || !entryPath}
             >
               {busy ? <LoaderCircle className="spin" size={17} /> : <PackageOpen size={17} />}
               {busy ? t("Упаковываем и публикуем…", "Packaging and publishing…") : t("Опубликовать игру", "Publish game")}

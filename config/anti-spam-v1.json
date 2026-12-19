@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "publicationWindowMs": 604800000,
+  "updateWindowMs": 86400000,
+  "newTier": {
+    "maxPublications": 3,
+    "maxActive": 5,
+    "maxUpdates": 3,
+    "republishCooldownMs": 86400000
+  },
+  "establishedTier": {
+    "maxPublications": 20,
+    "maxActive": 50,
+    "maxUpdates": 20,
+    "republishCooldownMs": 3600000
+  },
+  "restrictedTier": {
+    "maxPublications": 1,
+    "maxActive": 2,
+    "maxUpdates": 1,
+    "republishCooldownMs": 259200000
+  },
+  "establishedMinIndependentGroups": 2,
+  "establishedMinCleanReleases": 3,
+  "restoreNormalActivityMs": 2592000000,
+  "duplicatePackageThreshold": 0.95,
+  "duplicateMetadataThreshold": 0.90,
+  "similarTitleThreshold": 0.88,
+  "similarDescriptionThreshold": 0.80,
+  "maxEventBytes": 65536,
+  "maxEventsPerResponse": 64,
+  "maxEventsPerActor": 8,
+  "complaintGroupWindowMs": 604800000,
+  "maxComplaintsPerGroupWindow": 1
+}

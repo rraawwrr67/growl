@@ -77,3 +77,57 @@ pub enum IndexResponse {
     Rejected { reason: String },
     RateLimited,
 }
+
+/// Independent signed game verification exchange. Game bytes stay on /growl/exchange/1.
+pub const VERIFICATION_PROTOCOL_NAME: &str = "/growl/verification/1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum VerificationRequest {
+    PublishReport {
+        report: growl_verification::VerificationReport,
+    },
+    GetReports {
+        release_id: String,
+        manifest_hash: String,
+        limit: u32,
+    },
+    GetReleaseCandidates {
+        since_ms: u64,
+        limit: u32,
+    },
+    PublishVerifierEvent {
+        event: growl_verification::VerifierKeyEvent,
+    },
+    GetVerifierEvents {
+        verifier_id: String,
+    },
+    PublishAntiSpamEvent {
+        event: growl_antispam::AntiSpamEvent,
+    },
+    GetAntiSpamEvents {
+        subject_id: String,
+        after_event_id: Option<String>,
+        limit: u32,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum VerificationResponse {
+    Accepted,
+    Reports {
+        reports: Vec<growl_verification::VerificationReport>,
+    },
+    ReleaseCandidates {
+        releases: Vec<growl_verification::ReleaseCandidate>,
+    },
+    VerifierEvents {
+        events: Vec<growl_verification::VerifierKeyEvent>,
+    },
+    AntiSpamEvents {
+        events: Vec<growl_antispam::AntiSpamEvent>,
+    },
+    Rejected {
+        reason: String,
+    },
+    RateLimited,
+}

@@ -1,0 +1,16 @@
+[package]
+name = "growl-antispam"
+description = "Local publication limits, duplicate detection and signed anti-spam events for Growl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+growl-core.workspace = true
+growl-verification.workspace = true
+ed25519-dalek.workspace = true
+sha2.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

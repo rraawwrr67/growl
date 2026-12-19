@@ -49,6 +49,15 @@ pub struct Manifest {
     /// derived from `chunk_size`); required for fastcdc.
     #[serde(default)]
     pub chunk_lengths: Vec<u64>,
+    /// Declared product type, currently "game" for installable game packages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product_type: Option<String>,
+    /// Declared target platforms: windows, macos and/or linux.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub platforms: Vec<String>,
+    /// Publisher-signed release identity. Absent in legacy unsigned manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<crate::publisher::SignedRelease>,
 }
 
 fn default_algo() -> String {
@@ -86,6 +95,9 @@ impl Manifest {
             cover: None,
             entry_path: None,
             chunk_lengths: vec![],
+            product_type: None,
+            platforms: vec![],
+            publisher: None,
         })
     }
 
@@ -148,6 +160,9 @@ impl Manifest {
             cover: None,
             entry_path: None,
             chunk_lengths: chunks.iter().map(|c| c.len).collect(),
+            product_type: None,
+            platforms: vec![],
+            publisher: None,
         })
     }
 
@@ -242,6 +257,19 @@ impl Manifest {
                 return Err(CoreError::InvalidManifest("invalid game entry path".into()));
             }
         }
+        if let Some(product_type) = &self.product_type {
+            if product_type != "game" || self.product.is_none() || self.entry_path.is_none() {
+                return Err(CoreError::InvalidManifest("invalid declared product type".into()));
+            }
+        }
+        if self.platforms.iter().any(|platform| !matches!(platform.as_str(), "windows" | "macos" | "linux")) {
+            return Err(CoreError::InvalidManifest("invalid declared platform".into()));
+        }
+        let mut unique_platforms = std::collections::HashSet::new();
+        if self.platforms.iter().any(|platform| !unique_platforms.insert(platform)) {
+            return Err(CoreError::InvalidManifest("duplicate declared platform".into()));
+        }
+        self.verify_publisher()?;
         Ok(())
     }
 
@@ -337,6 +365,9 @@ mod tests {
             cover: None,
             entry_path: None,
             chunk_lengths: vec![],
+            product_type: None,
+            platforms: vec![],
+            publisher: None,
         };
         assert_eq!(m.chunk_len(0), Some(0));
         assert_eq!(m.chunk_len(1), None);
@@ -359,6 +390,9 @@ mod tests {
             cover: None,
             entry_path: None,
             chunk_lengths: vec![],
+            product_type: None,
+            platforms: vec![],
+            publisher: None,
         };
         manifest.validate().unwrap();
 

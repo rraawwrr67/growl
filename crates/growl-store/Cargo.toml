@@ -7,9 +7,12 @@ license.workspace = true
 
 [dependencies]
 growl-core.workspace = true
+growl-verification.workspace = true
+growl-antispam.workspace = true
 growl-econ.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 hex.workspace = true
 

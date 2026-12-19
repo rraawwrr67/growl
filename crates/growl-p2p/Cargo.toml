@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 growl-core.workspace = true
+growl-verification.workspace = true
+growl-antispam.workspace = true
 growl-store.workspace = true
 growl-econ.workspace = true
 growl-payments = { path = "../growl-payments" }
@@ -29,3 +31,4 @@ sha2.workspace = true
 
 [dev-dependencies]
 growl-auth = { path = "../growl-auth" }
+zip = { version = "4", default-features = false, features = ["deflate"] }
